@@ -1,0 +1,310 @@
+// Slotly — scheduling links like Calendly. Hosts set event types and weekly hours; invitees pick a free time in their own
+// time zone; bookings avoid clashes (other bookings + the host's own calendar via an iCal link), with buffers, notice,
+// daily limits, group seats, reschedule/cancel links, .ics invites, a calendar feed, e-mails and reminders.
+// Zero dependencies: Node 18+. Data in DATA_DIR/db.json.
+//
+//   PUBLIC_URL          public address (links in e-mails), e.g. https://slotly.shipvolta.com
+//   RESEND_API_KEY, MAIL_FROM   e-mails (confirmations, cancellations, reminders) through Resend, e.g. MAIL_FROM="Slotly <bookings@yourdomain.com>"
+//   STRIPE_SECRET_KEY   paid plans (Standard / Teams) with Stripe Checkout; CURRENCY (default usd), STANDARD_PRICE, TEAMS_PRICE
+const http = require('http'), crypto = require('crypto'), fs = require('fs'), path = require('path'), zlib = require('zlib');
+const PORT = process.env.PORT || 3000, DATA_DIR = process.env.DATA_DIR || path.join(__dirname, 'data'), PUB = path.join(__dirname, 'public');
+fs.mkdirSync(DATA_DIR, { recursive: true });
+const PUBLIC_URL = (process.env.PUBLIC_URL || '').replace(/\/$/, '');
+const RESEND = process.env.RESEND_API_KEY || '', MAIL_FROM = process.env.MAIL_FROM || 'Slotly <onboarding@resend.dev>';
+const STRIPE = process.env.STRIPE_SECRET_KEY || '', CURRENCY = (process.env.CURRENCY || 'usd').toLowerCase();
+const PLANS = { free: { name: 'Free', price: 0, events: 1 }, standard: { name: 'Standard', price: +(process.env.STANDARD_PRICE || 10), events: 1000 }, teams: { name: 'Teams', price: +(process.env.TEAMS_PRICE || 16), events: 1000 } };
+const RESERVED = new Set(['app', 'api', 'login', 'signup', 'plans', 'pricing', 'booking', 'cal', 'embed', 'about', 'help', 'admin', 'static', 'u', 'p', 'settings', 'assets', 'favicon.ico', 'icon.svg', 'manifest.webmanifest', 'style.css', 'app.js', 'book.js', 'embed.js']);
+
+// ---------- storage ----------
+const DB_FILE = path.join(DATA_DIR, 'db.json');
+let db = { users: {}, sessions: {}, events: {}, schedules: {}, bookings: {} };
+try { db = { ...db, ...JSON.parse(fs.readFileSync(DB_FILE, 'utf8')) }; } catch (_) {}
+let saveT; const save = () => { clearTimeout(saveT); saveT = setTimeout(() => { fs.writeFileSync(DB_FILE + '.tmp', JSON.stringify(db)); fs.renameSync(DB_FILE + '.tmp', DB_FILE); }, 150); };
+const hash = (pw, salt = crypto.randomBytes(16).toString('hex')) => salt + ':' + crypto.scryptSync(pw, salt, 32).toString('hex');
+const checkPw = (pw, h) => { const [salt, x] = String(h).split(':'); if (!salt || !x) return false; return crypto.timingSafeEqual(Buffer.from(x, 'hex'), Buffer.from(crypto.scryptSync(pw, salt, 32).toString('hex'), 'hex')); };
+const id = (n = 8) => crypto.randomBytes(n).toString('base64url');
+const clean = (s, n) => String(s ?? '').replace(/[\u0000-\u0008\u000b-\u001f]/g, '').trim().slice(0, n);
+const MIN = 6e4, DAY = 864e5;
+
+// ---------- time zones without libraries ----------
+const tzOk = tz => { try { new Intl.DateTimeFormat('en-US', { timeZone: tz }); return true; } catch (_) { return false; } };
+const dtfCache = new Map();
+function parts(t, tz) { let f = dtfCache.get(tz); if (!f) { f = new Intl.DateTimeFormat('en-US', { timeZone: tz, hourCycle: 'h23', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', weekday: 'short' }); dtfCache.set(tz, f); }
+  const o = {}; for (const p of f.formatToParts(new Date(t))) o[p.type] = p.value; return { y: +o.year, m: +o.month, d: +o.day, h: +o.hour % 24, mi: +o.minute, s: +o.second, wd: ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'].indexOf(o.weekday) }; }
+const offset = (t, tz) => { const p = parts(t, tz); return Date.UTC(p.y, p.m - 1, p.d, p.h, p.mi, p.s) - Math.floor(t / 1000) * 1000; };
+function zoned(y, m, d, minutes, tz) { const g = Date.UTC(y, m - 1, d, 0, minutes); let t = g - offset(g, tz); const o2 = offset(t, tz); if (o2 !== g - t) t = g - o2; return t; } // local wall time -> UTC ms
+const ymd = (t, tz) => { const p = parts(t, tz); return `${p.y}-${String(p.m).padStart(2, '0')}-${String(p.d).padStart(2, '0')}`; };
+const fmtWhen = (t, tz) => new Intl.DateTimeFormat('en-US', { timeZone: tz, weekday: 'long', month: 'long', day: 'numeric', year: 'numeric', hour: 'numeric', minute: '2-digit' }).format(new Date(t)) + ' (' + tz.replace(/_/g, ' ') + ')';
+
+// ---------- the host's own calendar (busy times from an iCal / .ics link) ----------
+const icsCache = new Map(); // url -> { at, busy: [[s,e]] }
+function unfold(t) { return t.replace(/\r\n/g, '\n').replace(/\n[ \t]/g, ''); }
+function icsTime(v, params, fallbackTz) {
+  const m = v.match(/^(\d{4})(\d{2})(\d{2})(?:T(\d{2})(\d{2})(\d{2})?(Z)?)?$/); if (!m) return null; const [, y, mo, d, h, mi, s, z] = m;
+  if (!h) return { t: Date.UTC(+y, mo - 1, +d), allDay: true, y: +y, m: +mo, d: +d };
+  if (z) return { t: Date.UTC(+y, mo - 1, +d, +h, +mi, +(s || 0)) };
+  const tz = (params.match(/TZID=([^;:]+)/) || [])[1]; const zz = tz && tzOk(tz) ? tz : fallbackTz || 'UTC'; return { t: zoned(+y, +mo, +d, +h * 60 + +mi, zz) };
+}
+function parseIcs(text, hostTz, from, to) {
+  const busy = []; for (const ev of unfold(text).split('BEGIN:VEVENT').slice(1)) {
+    const body = ev.split('END:VEVENT')[0], line = k => { const m = body.match(new RegExp('^' + k + '([;:][^\\n]*)$', 'm')); if (!m) return null; const i = m[1].indexOf(':'); return { params: m[1].slice(0, i), v: m[1].slice(i + 1).trim() }; };
+    if (/^TRANSP:TRANSPARENT/m.test(body) || /^STATUS:CANCELLED/m.test(body)) continue;
+    const ds = line('DTSTART'); if (!ds) continue; const s = icsTime(ds.v, ds.params, hostTz); if (!s) continue;
+    const de = line('DTEND'); let e = de ? icsTime(de.v, de.params, hostTz) : null; let dur = e ? e.t - s.t : (s.allDay ? DAY : 30 * MIN);
+    if (s.allDay) { s.t = zoned(s.y, s.m, s.d, 0, hostTz); dur = e && e.allDay ? Math.round((e.t - Date.UTC(s.y, s.m - 1, s.d)) / DAY) * DAY : DAY; }
+    const ex = new Set([...body.matchAll(/^EXDATE[^:]*:(.+)$/gm)].flatMap(m => m[1].split(',')).map(v => { const x = icsTime(v.trim(), '', hostTz); return x && x.t; }));
+    const rr = line('RRULE');
+    if (!rr) { if (s.t < to && s.t + dur > from) busy.push([s.t, s.t + dur]); continue; }
+    const R = Object.fromEntries(rr.v.split(';').map(x => x.split('='))), freq = R.FREQ, iv = +(R.INTERVAL || 1), until = R.UNTIL ? (icsTime(R.UNTIL, '', hostTz) || {}).t : Infinity, count = +(R.COUNT || 0);
+    const days = R.BYDAY ? R.BYDAY.split(',').map(d => ['SU', 'MO', 'TU', 'WE', 'TH', 'FR', 'SA'].indexOf(d.slice(-2))) : null;
+    if (!['DAILY', 'WEEKLY', 'MONTHLY', 'YEARLY'].includes(freq)) continue;
+    const sp = parts(s.t, hostTz), minutes = sp.h * 60 + sp.mi; let n = 0;
+    for (let k = 0; k < 800; k++) { // walk day by day (enough for a 2-month window), in the host's zone
+      const day = new Date(Date.UTC(sp.y, sp.m - 1, sp.d + k)), Y = day.getUTCFullYear(), M = day.getUTCMonth() + 1, D = day.getUTCDate(), wd = day.getUTCDay(), weeks = Math.floor(k / 7);
+      let hit = false; if (freq === 'DAILY') hit = k % iv === 0; else if (freq === 'WEEKLY') hit = (days ? days.includes(wd) : wd === sp.wd) && Math.floor((k + sp.wd) / 7) % iv === 0;
+      else if (freq === 'MONTHLY') hit = D === sp.d && ((Y - sp.y) * 12 + M - sp.m) % iv === 0; else hit = D === sp.d && M === sp.m;
+      void weeks; if (!hit) continue; const t = zoned(Y, M, D, minutes, hostTz); if (t > until || t > to) break; n++; if (count && n > count) break;
+      if (!ex.has(t) && t + dur > from) busy.push([t, t + dur]);
+    }
+  }
+  return busy;
+}
+async function hostBusy(u, from, to) {
+  if (!u.ics) return []; const c = icsCache.get(u.ics);
+  if (!c || Date.now() - c.at > 10 * MIN) {
+    try { const r = await fetch(u.ics.replace(/^webcal:/, 'https:'), { signal: AbortSignal.timeout(8000) }); const t = await r.text(); if (!r.ok || !/BEGIN:VCALENDAR/.test(t)) throw new Error('not a calendar');
+      icsCache.set(u.ics, { at: Date.now(), text: t.slice(0, 3e6) }); u.icsError = null; } catch (e) { u.icsError = 'Could not read your calendar link'; if (!c) return []; }
+  }
+  const e = icsCache.get(u.ics); return e ? parseIcs(e.text, u.tz || 'UTC', from, to) : [];
+}
+
+// ---------- availability ----------
+const DAYS = ['sun', 'mon', 'tue', 'wed', 'thu', 'fri', 'sat'];
+const defaultRules = () => ({ sun: [], mon: [[540, 1020]], tue: [[540, 1020]], wed: [[540, 1020]], thu: [[540, 1020]], fri: [[540, 1020]], sat: [] });
+function intervalsFor(sch, Y, M, D) { const key = `${Y}-${String(M).padStart(2, '0')}-${String(D).padStart(2, '0')}`; if (sch.overrides && sch.overrides[key]) return sch.overrides[key]; return sch.rules[DAYS[new Date(Date.UTC(Y, M - 1, D)).getUTCDay()]] || []; }
+async function slots(ev, from, to, exclude) {
+  const u = db.users[ev.owner], sch = db.schedules[ev.schedule] || Object.values(db.schedules).find(s => s.owner === ev.owner); if (!u || !sch) return [];
+  const tz = sch.tz || u.tz || 'UTC', dur = ev.duration * MIN, inc = (ev.increment || ev.duration || 30) * MIN, now = Date.now();
+  const lo = Math.max(from, now + (ev.notice || 0) * MIN), hi = Math.min(to, now + (ev.window || 60) * DAY); if (hi <= lo) return [];
+  const mine = Object.values(db.bookings).filter(b => b.owner === ev.owner && b.id !== exclude && (b.status === 'confirmed' || (b.status === 'pending' && b.holdUntil > now)) && b.end > lo - DAY && b.start < hi + DAY);
+  const busy = mine.filter(b => b.event !== ev.id || (ev.seats || 1) <= 1).map(b => { const e = db.events[b.event] || {}; return [b.start - (e.bufBefore || 0) * MIN, b.end + (e.bufAfter || 0) * MIN]; }).concat(await hostBusy(u, lo - DAY, hi + DAY));
+  const perDay = {}; mine.filter(b => b.event === ev.id).forEach(b => { const k = ymd(b.start, tz); perDay[k] = (perDay[k] || 0) + 1; });
+  const out = [], start = parts(lo - DAY, tz);
+  for (let k = 0; k < 400; k++) { const day = new Date(Date.UTC(start.y, start.m - 1, start.d + k)), Y = day.getUTCFullYear(), M = day.getUTCMonth() + 1, D = day.getUTCDate();
+    if (zoned(Y, M, D, 0, tz) > hi) break; const key = `${Y}-${String(M).padStart(2, '0')}-${String(D).padStart(2, '0')}`; if (ev.maxPerDay && (perDay[key] || 0) >= ev.maxPerDay) continue;
+    for (const [a, b] of intervalsFor(sch, Y, M, D)) for (let mm = a; mm + ev.duration <= b; mm += inc / MIN) {
+      const s = zoned(Y, M, D, mm, tz), e = s + dur; if (s < lo || s > hi) continue;
+      const s0 = s - (ev.bufBefore || 0) * MIN, e0 = e + (ev.bufAfter || 0) * MIN; if (busy.some(([x, y]) => x < e0 && y > s0)) continue;
+      if ((ev.seats || 1) > 1) { const taken = mine.filter(q => q.event === ev.id && q.start === s).length; if (taken >= ev.seats) continue; }
+      out.push(s);
+    } }
+  return [...new Set(out)].sort((a, b) => a - b);
+}
+
+// ---------- invites, e-mail ----------
+const base = req => PUBLIC_URL || (req ? `${(req.headers['x-forwarded-proto'] || 'http').split(',')[0]}://${req.headers['x-forwarded-host'] || req.headers.host}` : '');
+const icsEsc = s => String(s || '').replace(/[\\;,]/g, c => '\\' + c).replace(/\n/g, '\\n');
+const icsDate = t => new Date(t).toISOString().replace(/[-:]/g, '').replace(/\.\d{3}/, '');
+function locText(ev, b) { const l = ev.location || {}; return l.type === 'phone' ? (l.value ? 'Phone: ' + l.value : 'Phone call: ' + ((b && b.invitee.phone) || 'the host will call you')) : l.type === 'ask' ? (b && b.invitee.location) || '' : l.value || ({ zoom: 'Zoom (link to follow)', meet: 'Google Meet (link to follow)', inperson: 'In person' }[l.type] || ''); }
+function ics(bs, method = 'REQUEST', name = 'Slotly') {
+  return ['BEGIN:VCALENDAR', 'VERSION:2.0', 'PRODID:-//Slotly//EN', 'CALSCALE:GREGORIAN', 'METHOD:' + method, 'X-WR-CALNAME:' + icsEsc(name), ...bs.flatMap(b => { const ev = db.events[b.event] || {}, h = db.users[b.owner] || {};
+    return ['BEGIN:VEVENT', 'UID:' + b.id + '@slotly', 'DTSTAMP:' + icsDate(b.created || Date.now()), 'DTSTART:' + icsDate(b.start), 'DTEND:' + icsDate(b.end), 'SUMMARY:' + icsEsc(`${ev.title || 'Meeting'}: ${h.display || h.name} & ${b.invitee.name}`),
+      'DESCRIPTION:' + icsEsc((ev.description ? ev.description + '\n\n' : '') + (b.invitee.notes ? 'Notes: ' + b.invitee.notes + '\n' : '') + (b.manage ? 'Reschedule or cancel: ' + b.manage : '')), 'LOCATION:' + icsEsc(locText(ev, b)),
+      'ORGANIZER;CN=' + icsEsc(h.display || h.name) + ':mailto:' + (h.email || 'no-reply@slotly.app'), 'ATTENDEE;CN=' + icsEsc(b.invitee.name) + ';RSVP=TRUE:mailto:' + b.invitee.email, 'STATUS:' + (b.status === 'cancelled' ? 'CANCELLED' : 'CONFIRMED'), 'SEQUENCE:' + (b.seq || 0), 'END:VEVENT']; }), 'END:VCALENDAR'].join('\r\n');
+}
+async function mail(to, subject, html, attach) {
+  if (!RESEND || !to) return false;
+  try { const r = await fetch('https://api.resend.com/emails', { method: 'POST', headers: { Authorization: 'Bearer ' + RESEND, 'Content-Type': 'application/json' }, body: JSON.stringify({ from: MAIL_FROM, to: [to], subject, html, ...(attach ? { attachments: [{ filename: 'invite.ics', content: Buffer.from(attach).toString('base64') }] } : {}) }) }); return r.ok; } catch (_) { return false; }
+}
+const h = s => String(s ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+function card(title, rows, btn) { return `<div style="font-family:Inter,Arial,sans-serif;max-width:520px;margin:0 auto;padding:24px;color:#14161f"><h2 style="margin:0 0 16px">${h(title)}</h2><table style="border-collapse:collapse;width:100%">${rows.map(([k, v]) => `<tr><td style="padding:6px 0;color:#6a6f80;width:110px;vertical-align:top">${h(k)}</td><td style="padding:6px 0">${h(v)}</td></tr>`).join('')}</table>${btn ? `<p style="margin-top:20px"><a href="${h(btn[1])}" style="background:#0b6e4f;color:#fff;padding:10px 18px;border-radius:999px;text-decoration:none">${h(btn[0])}</a></p>` : ''}<p style="color:#9aa0ad;font-size:12px;margin-top:28px">Sent by Slotly</p></div>`; }
+function notifyBooked(b, req, kind = 'new') {
+  const ev = db.events[b.event], u = db.users[b.owner]; if (!ev || !u) return; const inv = ics([b], 'REQUEST', ev.title);
+  const rows = tz => [['What', ev.title], ['When', fmtWhen(b.start, tz)], ['Who', `${u.display || u.name} and ${b.invitee.name}`], ['Where', locText(ev, b) || '—'], ...(b.invitee.notes ? [['Notes', b.invitee.notes]] : [])];
+  mail(b.invitee.email, `${kind === 'rescheduled' ? 'Updated' : 'Confirmed'}: ${ev.title} with ${u.display || u.name}`, card(kind === 'rescheduled' ? 'Your meeting has a new time' : 'You are scheduled', rows(b.invitee.tz || u.tz), ['Reschedule or cancel', b.manage]), inv);
+  if (u.email && u.notify !== false) mail(u.email, `${kind === 'rescheduled' ? 'Rescheduled' : 'New event'}: ${b.invitee.name} — ${ev.title}`, card(kind === 'rescheduled' ? 'A meeting was rescheduled' : 'New meeting booked', [...rows(u.tz), ['Email', b.invitee.email], ...Object.entries(b.invitee.answers || {}).map(([k, v]) => [k, v])], ['Open Slotly', base(req) + '/app']), inv);
+}
+function notifyCancelled(b, by, req) {
+  const ev = db.events[b.event] || {}, u = db.users[b.owner] || {}, inv = ics([b], 'CANCEL', ev.title);
+  const rows = tz => [['What', ev.title], ['When', fmtWhen(b.start, tz)], ['Cancelled by', by === 'host' ? (u.display || u.name) : b.invitee.name], ...(b.reason ? [['Reason', b.reason]] : [])];
+  mail(b.invitee.email, `Cancelled: ${ev.title} with ${u.display || u.name}`, card('This meeting was cancelled', rows(b.invitee.tz || u.tz), [`Book another time`, base(req) + '/' + u.name + '/' + ev.slug]), inv);
+  if (u.email && u.notify !== false) mail(u.email, `Cancelled: ${b.invitee.name} — ${ev.title}`, card('A meeting was cancelled', rows(u.tz)), inv);
+}
+setInterval(() => { // reminders 24 h and 1 h before (Standard and Teams), and expired payment holds
+  const now = Date.now(); let ch = false;
+  for (const b of Object.values(db.bookings)) {
+    if (b.status === 'pending' && b.holdUntil < now) { b.status = 'expired'; ch = true; continue; }
+    if (b.status !== 'confirmed' || b.start < now) continue; const u = db.users[b.owner], ev = db.events[b.event]; if (!u || !ev || planOf(u) === 'free' || ev.reminders === false) continue;
+    for (const [k, ms] of [['r24', DAY], ['r1', 60 * MIN]]) if (!b[k] && b.start - now <= ms && b.start - now > ms - 30 * MIN) { b[k] = true; ch = true; mail(b.invitee.email, `Reminder: ${ev.title} ${k === 'r1' ? 'in 1 hour' : 'tomorrow'}`, card('Reminder', [['What', ev.title], ['When', fmtWhen(b.start, b.invitee.tz || u.tz)], ['Where', locText(ev, b) || '—']], ['Reschedule or cancel', b.manage])); }
+  }
+  if (ch) save();
+}, 60000).unref();
+
+// ---------- plans ----------
+const planOf = u => (u && u.plan && PLANS[u.plan] && (u.planUntil || 0) > Date.now() ? u.plan : 'free');
+async function stripe(pathname, form) {
+  const r = await fetch((process.env.STRIPE_API || 'https://api.stripe.com/v1/') + pathname, { method: form ? 'POST' : 'GET', headers: { Authorization: 'Bearer ' + STRIPE, ...(form ? { 'Content-Type': 'application/x-www-form-urlencoded' } : {}) }, body: form ? new URLSearchParams(form) : undefined });
+  const j = await r.json(); if (!r.ok) throw new Error((j.error && j.error.message) || 'Payment service error'); return j;
+}
+const periodEnd = sub => 1000 * (sub.current_period_end || (sub.items && sub.items.data && sub.items.data[0] && sub.items.data[0].current_period_end) || 0);
+async function refreshPlan(u) { if (!STRIPE || !u.sub || planOf(u) !== 'free' || Date.now() - (u.subChecked || 0) < 36e5) return; u.subChecked = Date.now();
+  try { const sub = await stripe('subscriptions/' + encodeURIComponent(u.sub)); if (['active', 'trialing'].includes(sub.status)) u.planUntil = periodEnd(sub) + 36e5 * 6; else if (sub.status === 'canceled') u.sub = null; save(); } catch (_) {} }
+
+// ---------- http ----------
+const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.svg': 'image/svg+xml', '.png': 'image/png', '.json': 'application/json' };
+const send = (res, code, obj) => { res.writeHead(code, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' }); res.end(JSON.stringify(obj)); };
+const userOf = req => { const t = (req.headers.authorization || '').replace(/^Bearer /, ''); const n = db.sessions[t]; return n && db.users[n] ? db.users[n] : null; };
+async function body(req) { let n = 0; const ch = []; for await (const c of req) { n += c.length; if (n > 2e5) throw new Error('too big'); ch.push(c); } try { return JSON.parse(Buffer.concat(ch).toString() || '{}'); } catch { return {}; } }
+const rate = new Map(); const limited = (key, max, ms) => { const a = (rate.get(key) || []).filter(t => Date.now() - t < ms); if (a.length >= max) return true; a.push(Date.now()); rate.set(key, a); return false; };
+const meOut = u => ({ name: u.name, display: u.display || u.name, email: u.email || '', tz: u.tz || 'UTC', welcome: u.welcome || '', color: u.color || '#0b6e4f', avatar: u.avatar || '', ics: u.ics || '', icsError: u.icsError || null, notify: u.notify !== false,
+  feed: u.feed, plan: planOf(u), planUntil: planOf(u) === 'free' ? null : u.planUntil, canManage: !!(STRIPE && u.customer), email_on: !!RESEND });
+const evOut = e => ({ id: e.id, slug: e.slug, title: e.title, duration: e.duration, description: e.description || '', color: e.color, location: e.location || { type: 'meet' }, schedule: e.schedule, bufBefore: e.bufBefore || 0, bufAfter: e.bufAfter || 0,
+  notice: e.notice ?? 240, maxPerDay: e.maxPerDay || 0, window: e.window || 60, increment: e.increment || 0, questions: e.questions || [], seats: e.seats || 1, active: e.active !== false, secret: !!e.secret, reminders: e.reminders !== false, created: e.created });
+const bOut = (b, host) => { const ev = db.events[b.event] || {}; return { id: b.id, event: b.event, eventTitle: ev.title, color: ev.color, start: b.start, end: b.end, status: b.status, invitee: host ? b.invitee : { name: b.invitee.name, tz: b.invitee.tz }, location: locText(ev, b), reason: b.reason || '', created: b.created, ...(host ? { manage: b.manage } : {}) }; };
+const slugify = s => clean(s, 60).toLowerCase().normalize('NFKD').replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 40) || 'meeting';
+function sanitizeEvent(b, e, owner) {
+  const durs = Math.round(+b.duration); if (!(durs >= 5 && durs <= 720)) throw new Error('Duration: 5–720 minutes.');
+  const title = clean(b.title, 80); if (!title) throw new Error('Give your event a name.');
+  let slug = slugify(b.slug || title); const taken = s => Object.values(db.events).some(x => x.owner === owner && x.slug === s && x.id !== (e && e.id)); if (taken(slug)) { let i = 2; while (taken(slug + '-' + i)) i++; slug = slug + '-' + i; }
+  const L = b.location || {}, loc = { type: ['zoom', 'meet', 'phone', 'inperson', 'custom', 'ask'].includes(L.type) ? L.type : 'meet', value: clean(L.value, 300) };
+  const qs = (Array.isArray(b.questions) ? b.questions : []).slice(0, 10).map(q => ({ id: clean(q.id, 12) || id(4), label: clean(q.label, 120), type: ['text', 'textarea', 'phone'].includes(q.type) ? q.type : 'text', required: !!q.required })).filter(q => q.label);
+  const n = (v, lo, hi, d) => { v = Math.round(+v); return isFinite(v) ? Math.max(lo, Math.min(hi, v)) : d; };
+  const sch = db.schedules[b.schedule] && db.schedules[b.schedule].owner === owner ? b.schedule : (Object.values(db.schedules).find(s => s.owner === owner) || {}).id;
+  return { title, slug, duration: durs, description: clean(b.description, 2000), color: /^#[0-9a-f]{6}$/i.test(b.color) ? b.color : '#0b6e4f', location: loc, schedule: sch, bufBefore: n(b.bufBefore, 0, 240, 0), bufAfter: n(b.bufAfter, 0, 240, 0),
+    notice: n(b.notice, 0, 43200, 240), maxPerDay: n(b.maxPerDay, 0, 100, 0), window: n(b.window, 1, 365, 60), increment: n(b.increment, 0, 240, 0), questions: qs, seats: n(b.seats, 1, 500, 1), active: b.active !== false, secret: !!b.secret, reminders: b.reminders !== false };
+}
+function sanitizeSchedule(b) {
+  const rules = {}; for (const d of DAYS) rules[d] = (Array.isArray(b.rules && b.rules[d]) ? b.rules[d] : []).map(([a, c]) => [Math.round(+a), Math.round(+c)]).filter(([a, c]) => a >= 0 && c <= 1440 && c > a).sort((x, y) => x[0] - y[0]).slice(0, 8);
+  const overrides = {}; for (const [k, v] of Object.entries(b.overrides || {}).slice(0, 200)) if (/^\d{4}-\d{2}-\d{2}$/.test(k) && Array.isArray(v)) overrides[k] = v.map(([a, c]) => [Math.round(+a), Math.round(+c)]).filter(([a, c]) => a >= 0 && c <= 1440 && c > a).slice(0, 8);
+  return { name: clean(b.name, 60) || 'Working hours', tz: tzOk(b.tz) ? b.tz : 'UTC', rules, overrides };
+}
+
+const ASSET_V = Date.now().toString(36);
+const server = http.createServer(async (req, res) => {
+  const url = new URL(req.url, 'http://x'), p = url.pathname;
+  res.setHeader('X-Content-Type-Options', 'nosniff'); res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+  try {
+    if (p.startsWith('/api/')) {
+      const me = userOf(req), b = ['POST', 'PUT', 'DELETE'].includes(req.method) ? await body(req) : {}, ip = String(req.headers['x-forwarded-for'] || req.socket.remoteAddress).split(',')[0].trim();
+      const M = (m, re) => req.method === m && (typeof re === 'string' ? p === re : p.match(re)); let m;
+      if (M('GET', '/api/info')) return send(res, 200, { payments: !!STRIPE, email: !!RESEND, currency: CURRENCY, plans: Object.entries(PLANS).map(([k, v]) => ({ id: k, ...v })) });
+
+      // ----- public booking -----
+      if ((m = M('GET', /^\/api\/p\/([a-z0-9_-]+)$/))) { const u = db.users[m[1]]; if (!u) return send(res, 404, { error: 'This page does not exist.' });
+        return send(res, 200, { host: { name: u.name, display: u.display || u.name, welcome: u.welcome || '', color: u.color || '#0b6e4f', avatar: u.avatar || '', tz: u.tz }, branding: planOf(u) === 'free', events: Object.values(db.events).filter(e => e.owner === u.name && e.active !== false && !e.secret).sort((a, c) => a.created - c.created).map(evOut).map(({ id: _, schedule, ...e }) => e) }); }
+      if ((m = M('GET', /^\/api\/p\/([a-z0-9_-]+)\/([a-z0-9-]+)$/))) { const u = db.users[m[1]], ev = u && Object.values(db.events).find(e => e.owner === u.name && e.slug === m[2]); if (!ev || ev.active === false) return send(res, 404, { error: 'This event is not available.' });
+        const { schedule, ...e } = evOut(ev); return send(res, 200, { host: { name: u.name, display: u.display || u.name, color: u.color || '#0b6e4f', avatar: u.avatar || '', tz: u.tz }, branding: planOf(u) === 'free', event: e }); }
+      if ((m = M('GET', /^\/api\/p\/([a-z0-9_-]+)\/([a-z0-9-]+)\/slots$/))) { const u = db.users[m[1]], ev = u && Object.values(db.events).find(e => e.owner === u.name && e.slug === m[2]); if (!ev || ev.active === false) return send(res, 404, { error: 'Not available' });
+        const from = +url.searchParams.get('from') || Date.now(), to = Math.min(+url.searchParams.get('to') || from + 35 * DAY, from + 45 * DAY); const ex = url.searchParams.get('reschedule');
+        return send(res, 200, { slots: await slots(ev, from, to, ex) }); }
+      if ((m = M('POST', /^\/api\/p\/([a-z0-9_-]+)\/([a-z0-9-]+)\/book$/))) {
+        if (limited('book:' + ip, 20, 36e5)) return send(res, 429, { error: 'Too many bookings from here. Try again later.' });
+        const u = db.users[m[1]], ev = u && Object.values(db.events).find(e => e.owner === u.name && e.slug === m[2]); if (!ev || ev.active === false) return send(res, 404, { error: 'This event is not available.' });
+        const name = clean(b.name, 80), email = clean(b.email, 120).toLowerCase(), start = Math.round(+b.start), tz = tzOk(b.tz) ? b.tz : u.tz || 'UTC';
+        if (!name) return send(res, 400, { error: 'Please enter your name.' }); if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return send(res, 400, { error: 'Please enter a valid email.' });
+        const answers = {}; for (const q of ev.questions || []) { const v = clean((b.answers || {})[q.id], 1000); if (q.required && !v) return send(res, 400, { error: `Please answer: ${q.label}` }); if (v) answers[q.label] = v; }
+        let old = null; if (b.reschedule) { old = db.bookings[b.reschedule]; if (!old || old.token !== b.token || old.status !== 'confirmed') return send(res, 400, { error: 'This booking can no longer be changed.' }); }
+        const free = await slots(ev, start - 1, start + 1, old && old.id); if (!free.includes(start)) return send(res, 409, { error: 'Sorry, that time was just taken. Please pick another.' });
+        const bk = { id: id(8), token: id(12), event: ev.id, owner: u.name, start, end: start + ev.duration * MIN, status: 'confirmed', created: Date.now(), invitee: { name, email, tz, notes: clean(b.notes, 1000), phone: clean(b.phone, 40), location: clean(b.location, 200), answers } };
+        bk.manage = base(req) + '/booking/' + bk.id + '?t=' + bk.token; db.bookings[bk.id] = bk;
+        if (old) { old.status = 'cancelled'; old.reason = 'Rescheduled'; old.rescheduledTo = bk.id; bk.rescheduledFrom = old.id; bk.seq = (old.seq || 0) + 1; }
+        save(); notifyBooked(bk, req, old ? 'rescheduled' : 'new');
+        return send(res, 200, { booking: { ...bOut(bk), manage: bk.manage, token: bk.token }, emailed: !!RESEND });
+      }
+      if ((m = M('GET', /^\/api\/booking\/([\w-]+)$/))) { const bk = db.bookings[m[1]]; if (!bk || bk.token !== url.searchParams.get('t')) return send(res, 404, { error: 'Booking not found.' }); const ev = db.events[bk.event] || {}, u = db.users[bk.owner] || {};
+        return send(res, 200, { booking: { ...bOut(bk), invitee: { name: bk.invitee.name, email: bk.invitee.email, tz: bk.invitee.tz } }, event: { title: ev.title, slug: ev.slug, duration: ev.duration, color: ev.color }, host: { name: u.name, display: u.display || u.name }, rescheduledTo: bk.rescheduledTo || null }); }
+      if ((m = M('POST', /^\/api\/booking\/([\w-]+)\/cancel$/))) { const bk = db.bookings[m[1]]; if (!bk || bk.token !== b.token) return send(res, 404, { error: 'Booking not found.' }); if (bk.status !== 'confirmed') return send(res, 400, { error: 'This booking is already cancelled.' });
+        bk.status = 'cancelled'; bk.reason = clean(b.reason, 500); bk.cancelledBy = 'invitee'; bk.seq = (bk.seq || 0) + 1; save(); notifyCancelled(bk, 'invitee', req); return send(res, 200, { ok: true }); }
+
+      // ----- accounts -----
+      if (M('POST', '/api/register') || M('POST', '/api/login')) {
+        if (limited('auth:' + ip, 20, 6e5)) return send(res, 429, { error: 'Too many tries. Wait a few minutes.' });
+        const name = clean(b.name, 30).toLowerCase(), pw = String(b.password || '');
+        if (!/^[a-z0-9][a-z0-9_-]{2,29}$/.test(name)) return send(res, 400, { error: 'Your link name: 3–30 lowercase letters, numbers, - or _' });
+        if (pw.length < 6) return send(res, 400, { error: 'Password: at least 6 characters.' });
+        if (M('POST', '/api/register')) {
+          if (db.users[name] || RESERVED.has(name)) return send(res, 409, { error: 'That link name is taken.' });
+          const tz = tzOk(b.tz) ? b.tz : 'UTC'; db.users[name] = { name, pw: hash(pw), display: clean(b.display, 60) || name, email: clean(b.email, 120).toLowerCase(), tz, created: Date.now(), feed: id(16) };
+          const sid = id(6); db.schedules[sid] = { id: sid, owner: name, name: 'Working hours', tz, rules: defaultRules(), overrides: {} };
+          const eid = id(6); db.events[eid] = { id: eid, owner: name, created: Date.now(), ...sanitizeEvent({ title: '30 Minute Meeting', duration: 30, slug: '30min', location: { type: 'meet' }, schedule: sid, color: '#0b6e4f' }, null, name) };
+        } else if (!db.users[name] || !checkPw(pw, db.users[name].pw)) return send(res, 401, { error: 'Wrong name or password.' });
+        const t = id(24); db.sessions[t] = name; save(); return send(res, 200, { token: t, me: meOut(db.users[name]) });
+      }
+      if (!me) return send(res, 401, { error: 'Please log in.' });
+      if (M('GET', '/api/me')) { await refreshPlan(me); return send(res, 200, meOut(me)); }
+      if (M('POST', '/api/logout')) { delete db.sessions[(req.headers.authorization || '').replace(/^Bearer /, '')]; save(); return send(res, 200, { ok: true }); }
+      if (M('PUT', '/api/me')) {
+        if (b.display !== undefined) me.display = clean(b.display, 60) || me.name; if (b.email !== undefined) { const e = clean(b.email, 120).toLowerCase(); if (e && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(e)) return send(res, 400, { error: 'That email does not look right.' }); me.email = e; }
+        if (b.tz !== undefined && tzOk(b.tz)) me.tz = b.tz; if (b.welcome !== undefined) me.welcome = clean(b.welcome, 500); if (b.color && /^#[0-9a-f]{6}$/i.test(b.color)) me.color = b.color; if (b.notify !== undefined) me.notify = !!b.notify;
+        if (b.ics !== undefined) { const v = clean(b.ics, 1000); if (v && !/^(https?|webcal):\/\//.test(v)) return send(res, 400, { error: 'Paste the secret iCal address (it starts with https://).' }); if (v && planOf(me) === 'free') return send(res, 402, { error: 'Calendar sync is part of Standard.', needPlan: true }); me.ics = v; me.icsError = null; icsCache.delete(v);
+          if (v) { const busy = await hostBusy(me, Date.now(), Date.now() + 14 * DAY); save(); if (me.icsError) return send(res, 400, { error: me.icsError + '. Check the link and try again.' }); return send(res, 200, { ...meOut(me), busyCount: busy.length }); } }
+        if (b.feedReset) me.feed = id(16); save(); return send(res, 200, meOut(me));
+      }
+
+      // ----- event types -----
+      if (M('GET', '/api/events')) return send(res, 200, { events: Object.values(db.events).filter(e => e.owner === me.name).sort((a, c) => a.created - c.created).map(evOut) });
+      if (M('POST', '/api/events') || (m = M('PUT', /^\/api\/events\/([\w-]+)$/))) {
+        const e = m ? db.events[m[1]] : null; if (m && (!e || e.owner !== me.name)) return send(res, 404, { error: 'Event type not found' });
+        const activeCount = Object.values(db.events).filter(x => x.owner === me.name && x.active !== false && x.id !== (e && e.id)).length;
+        let v; try { v = sanitizeEvent(b, e, me.name); } catch (er) { return send(res, 400, { error: er.message }); }
+        if (v.active && activeCount >= PLANS[planOf(me)].events) return send(res, 402, { error: 'The Free plan has 1 active event type. Turn another one off, or upgrade to Standard for unlimited.', needPlan: true });
+        const out = e ? Object.assign(e, v) : (db.events[id(6)] = { id: null, owner: me.name, created: Date.now(), ...v }); if (!out.id) out.id = Object.keys(db.events).find(k => db.events[k] === out);
+        save(); return send(res, 200, evOut(out));
+      }
+      if ((m = M('DELETE', /^\/api\/events\/([\w-]+)$/))) { const e = db.events[m[1]]; if (!e || e.owner !== me.name) return send(res, 404, { error: 'Event type not found' }); delete db.events[m[1]]; save(); return send(res, 200, { ok: true }); }
+
+      // ----- availability -----
+      if (M('GET', '/api/schedules')) return send(res, 200, { schedules: Object.values(db.schedules).filter(s => s.owner === me.name) });
+      if (M('POST', '/api/schedules') || (m = M('PUT', /^\/api\/schedules\/([\w-]+)$/))) { const s = m ? db.schedules[m[1]] : null; if (m && (!s || s.owner !== me.name)) return send(res, 404, { error: 'Schedule not found' });
+        if (!s && Object.values(db.schedules).filter(x => x.owner === me.name).length >= 20) return send(res, 400, { error: 'That is a lot of schedules.' });
+        const v = sanitizeSchedule(b); const out = s ? Object.assign(s, v) : (() => { const sid = id(6); return db.schedules[sid] = { id: sid, owner: me.name, ...v }; })(); save(); return send(res, 200, out); }
+      if ((m = M('DELETE', /^\/api\/schedules\/([\w-]+)$/))) { const s = db.schedules[m[1]]; if (!s || s.owner !== me.name) return send(res, 404, { error: 'Schedule not found' }); if (Object.values(db.events).some(e => e.schedule === s.id)) return send(res, 400, { error: 'An event type still uses this schedule.' }); delete db.schedules[m[1]]; save(); return send(res, 200, { ok: true }); }
+
+      // ----- meetings -----
+      if (M('GET', '/api/bookings')) return send(res, 200, { bookings: Object.values(db.bookings).filter(x => x.owner === me.name && x.status !== 'expired').sort((a, c) => a.start - c.start).map(x => bOut(x, true)) });
+      if ((m = M('POST', /^\/api\/bookings\/([\w-]+)\/cancel$/))) { const bk = db.bookings[m[1]]; if (!bk || bk.owner !== me.name) return send(res, 404, { error: 'Meeting not found' }); if (bk.status !== 'confirmed') return send(res, 400, { error: 'Already cancelled.' });
+        bk.status = 'cancelled'; bk.reason = clean(b.reason, 500); bk.cancelledBy = 'host'; bk.seq = (bk.seq || 0) + 1; save(); notifyCancelled(bk, 'host', req); return send(res, 200, bOut(bk, true)); }
+      if ((m = M('POST', /^\/api\/bookings\/([\w-]+)\/noshow$/))) { const bk = db.bookings[m[1]]; if (!bk || bk.owner !== me.name) return send(res, 404, { error: 'Meeting not found' }); bk.noShow = !bk.noShow; save(); return send(res, 200, { noShow: bk.noShow }); }
+
+      // ----- billing -----
+      if (M('POST', '/api/billing/checkout')) { const plan = PLANS[b.plan] && b.plan !== 'free' ? b.plan : null; if (!plan) return send(res, 400, { error: 'Pick a plan.' }); if (!STRIPE) return send(res, 400, { error: 'Paid plans are not switched on yet.' });
+        if (planOf(me) === plan) return send(res, 400, { error: `You are already on ${PLANS[plan].name}.` }); if (me.sub && planOf(me) !== 'free') return send(res, 400, { error: 'Change or cancel your current plan from Manage billing first.' });
+        try { const j = await stripe('checkout/sessions', { mode: 'subscription', success_url: base(req) + '/app/billing?paid={CHECKOUT_SESSION_ID}', cancel_url: base(req) + '/app/billing', client_reference_id: me.name, 'metadata[user]': me.name, 'metadata[plan]': plan, ...(me.customer ? { customer: me.customer } : me.email ? { customer_email: me.email } : {}),
+          'line_items[0][quantity]': '1', 'line_items[0][price_data][currency]': CURRENCY, 'line_items[0][price_data][unit_amount]': String(Math.round(PLANS[plan].price * 100)), 'line_items[0][price_data][recurring][interval]': 'month', 'line_items[0][price_data][product_data][name]': `Slotly ${PLANS[plan].name}` });
+          return send(res, 200, { url: j.url }); } catch (e) { return send(res, 502, { error: e.message }); } }
+      if (M('POST', '/api/billing/confirm')) { if (!STRIPE) return send(res, 400, { error: 'Paid plans are off.' }); const sid = clean(b.session, 200); if (!/^cs_\w+$/.test(sid)) return send(res, 400, { error: 'Bad payment id.' });
+        try { const j = await stripe('checkout/sessions/' + encodeURIComponent(sid) + '?expand[]=subscription'); if (j.status !== 'complete' || (j.metadata || {}).user !== me.name || !j.subscription) return send(res, 400, { error: 'Payment not completed.' });
+          const sub = typeof j.subscription === 'string' ? await stripe('subscriptions/' + j.subscription) : j.subscription; me.plan = PLANS[j.metadata.plan] ? j.metadata.plan : 'standard'; me.sub = sub.id; me.customer = j.customer; me.planUntil = periodEnd(sub) + 36e5 * 6; me.subChecked = Date.now(); save(); return send(res, 200, meOut(me)); } catch (e) { return send(res, 502, { error: e.message }); } }
+      if (M('POST', '/api/billing/portal')) { if (!STRIPE || !me.customer) return send(res, 400, { error: 'No paid plan to manage.' });
+        const open = () => stripe('billing_portal/sessions', { customer: me.customer, return_url: base(req) + '/app/billing', ...(db.portalConfig ? { configuration: db.portalConfig } : {}) });
+        try { let j; try { j = await open(); } catch (e) { if (db.portalConfig || !/configuration/i.test(e.message)) throw e; const c = await stripe('billing_portal/configurations', { 'business_profile[headline]': 'Manage your Slotly plan', 'features[payment_method_update][enabled]': 'true', 'features[invoice_history][enabled]': 'true', 'features[subscription_cancel][enabled]': 'true', 'features[subscription_cancel][mode]': 'at_period_end' }); db.portalConfig = c.id; save(); j = await open(); }
+          return send(res, 200, { url: j.url }); } catch (e) { return send(res, 502, { error: e.message }); } }
+      return send(res, 404, { error: 'Not found' });
+    }
+
+    // .ics files: one booking (for the invitee) and the host's live calendar feed
+    let m;
+    if ((m = p.match(/^\/ics\/([\w-]+)\.ics$/))) { const bk = db.bookings[m[1]]; if (!bk || bk.token !== url.searchParams.get('t')) { res.writeHead(404); return res.end(); } res.writeHead(200, { 'Content-Type': 'text/calendar; charset=utf-8', 'Content-Disposition': 'attachment; filename="invite.ics"' }); return res.end(ics([bk], bk.status === 'cancelled' ? 'CANCEL' : 'PUBLISH')); }
+    if ((m = p.match(/^\/cal\/([\w-]+)\.ics$/))) { const u = Object.values(db.users).find(x => x.feed === m[1]); if (!u) { res.writeHead(404); return res.end(); }
+      const list = Object.values(db.bookings).filter(b => b.owner === u.name && b.status === 'confirmed' && b.end > Date.now() - 30 * DAY);
+      res.writeHead(200, { 'Content-Type': 'text/calendar; charset=utf-8', 'Cache-Control': 'no-cache' }); return res.end(ics(list, 'PUBLISH', 'Slotly — ' + (u.display || u.name))); }
+    if (p === '/embed.js') { // one line for other websites: <script src=".../embed.js" data-url=".../name/event"></script>
+      res.writeHead(200, { 'Content-Type': 'text/javascript; charset=utf-8', 'Cache-Control': 'public, max-age=3600', 'Access-Control-Allow-Origin': '*' });
+      return res.end(`(function(){var s=document.currentScript,u=s&&s.dataset.url;if(!u)return;var mode=s.dataset.mode||'inline';function frame(){var f=document.createElement('iframe');f.src=u+(u.indexOf('?')<0?'?':'&')+'embed=1';f.style.cssText='width:100%;height:'+(s.dataset.height||'700px')+';border:0;border-radius:12px';f.title='Book a time';return f}
+if(mode==='popup'){var b=document.createElement('button');b.textContent=s.dataset.text||'Book a time';b.style.cssText='background:'+(s.dataset.color||'#0b6e4f')+';color:#fff;border:0;border-radius:999px;padding:12px 22px;font:600 15px system-ui;cursor:pointer';b.onclick=function(){var o=document.createElement('div');o.style.cssText='position:fixed;inset:0;background:rgba(0,0,0,.5);z-index:2147483647;display:flex;align-items:center;justify-content:center;padding:16px';var w=document.createElement('div');w.style.cssText='background:#fff;border-radius:14px;width:100%;max-width:1000px;position:relative';var f=frame();f.style.height='min(720px,90vh)';var x=document.createElement('button');x.textContent='×';x.setAttribute('aria-label','Close');x.style.cssText='position:absolute;right:-10px;top:-10px;width:34px;height:34px;border-radius:50%;border:0;background:#fff;font-size:20px;cursor:pointer;box-shadow:0 2px 8px rgba(0,0,0,.3)';x.onclick=function(){o.remove()};o.onclick=function(e){if(e.target===o)o.remove()};w.appendChild(f);w.appendChild(x);o.appendChild(w);document.body.appendChild(o)};s.parentNode.insertBefore(b,s)}else s.parentNode.insertBefore(frame(),s)})();`); }
+    if (p === '/manifest.webmanifest') { res.writeHead(200, { 'Content-Type': 'application/manifest+json' }); return res.end(JSON.stringify({ name: 'Slotly', short_name: 'Slotly', start_url: '/app', display: 'standalone', background_color: '#ffffff', theme_color: '#0b6e4f', icons: [{ src: '/icon.svg', sizes: 'any', type: 'image/svg+xml' }] })); }
+    let f = path.normalize(path.join(PUB, p));
+    if (!f.startsWith(PUB) || !fs.existsSync(f) || fs.statSync(f).isDirectory()) f = path.join(PUB, 'index.html');
+    const ext = path.extname(f); let buf = fs.readFileSync(f);
+    if (ext === '.html') { buf = Buffer.from(buf.toString().replace(/(src|href)="(\/[\w./-]+\.(?:js|css))"/g, `$1="$2?v=${ASSET_V}"`));
+      const pm = p.match(/^\/([a-z0-9_-]+)(?:\/([a-z0-9-]+))?$/), u = pm && db.users[pm[1]]; // link previews for booking pages
+      if (u) { const ev = pm[2] && Object.values(db.events).find(e => e.owner === u.name && e.slug === pm[2]); const t = h(ev ? `${ev.title} with ${u.display || u.name}` : `Book time with ${u.display || u.name}`), d = h(ev ? `${ev.duration} min · pick a time that works for you` : (u.welcome || 'Pick a time that works for you'));
+        buf = Buffer.from(buf.toString().replace(/<title>[^<]*<\/title>/, `<title>${t} · Slotly</title>`).replace('</head>', `<meta property="og:title" content="${t}"><meta property="og:description" content="${d}"></head>`)); }
+      if (url.searchParams.get('embed') === '1') res.setHeader('Content-Security-Policy', 'frame-ancestors *'); else res.setHeader('X-Frame-Options', 'SAMEORIGIN'); }
+    const head = { 'Content-Type': MIME[ext] || 'application/octet-stream', 'Cache-Control': ext === '.html' ? 'no-cache' : 'public, max-age=3600' };
+    if (/\.(js|css|html|svg|json)$/.test(ext) && /gzip/.test(req.headers['accept-encoding'] || '')) { res.writeHead(200, { ...head, 'Content-Encoding': 'gzip', Vary: 'Accept-Encoding' }); return res.end(zlib.gzipSync(buf)); }
+    res.writeHead(200, head); res.end(buf);
+  } catch (e) { console.error(e); if (!res.headersSent) send(res, 500, { error: 'Server error' }); }
+});
+if (require.main === module) server.listen(PORT, () => console.log(`Slotly on :${PORT} — email: ${RESEND ? 'Resend' : 'off (set RESEND_API_KEY)'}`));
+module.exports = { zoned, parts, parseIcs, slots, db };
