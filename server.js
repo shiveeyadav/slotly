@@ -34,7 +34,7 @@ function parts(t, tz) { let f = dtfCache.get(tz); if (!f) { f = new Intl.DateTim
 const offset = (t, tz) => { const p = parts(t, tz); return Date.UTC(p.y, p.m - 1, p.d, p.h, p.mi, p.s) - Math.floor(t / 1000) * 1000; };
 function zoned(y, m, d, minutes, tz) { const g = Date.UTC(y, m - 1, d, 0, minutes); let t = g - offset(g, tz); const o2 = offset(t, tz); if (o2 !== g - t) t = g - o2; return t; } // local wall time -> UTC ms
 const ymd = (t, tz) => { const p = parts(t, tz); return `${p.y}-${String(p.m).padStart(2, '0')}-${String(p.d).padStart(2, '0')}`; };
-const fmtWhen = (t, tz) => new Intl.DateTimeFormat('en-US', { timeZone: tz, weekday: 'long', month: 'long', day: 'numeric', year: 'numeric', hour: 'numeric', minute: '2-digit' }).format(new Date(t)) + ' (' + tz.replace(/_/g, ' ') + ')';
+const fmtWhen = (t, tz) => (tz = tz || 'UTC', new Intl.DateTimeFormat('en-US', { timeZone: tz, weekday: 'long', month: 'long', day: 'numeric', year: 'numeric', hour: 'numeric', minute: '2-digit' }).format(new Date(t)) + ' (' + tz.replace(/_/g, ' ') + ')');
 
 // ---------- the host's own calendar (busy times from an iCal / .ics link) ----------
 const icsCache = new Map(); // url -> { at, busy: [[s,e]] }
@@ -223,6 +223,7 @@ const server = http.createServer(async (req, res) => {
       if ((m = M('GET', /^\/api\/p\/([a-z0-9_-]+)$/))) { const u = db.users[m[1]]; if (!u) return send(res, 404, { error: 'This page does not exist.' });
         return send(res, 200, { host: { name: u.name, display: u.display || u.name, welcome: u.welcome || '', color: u.color || '#0b6e4f', avatar: u.avatar || '', tz: u.tz }, branding: planOf(u) === 'free', events: Object.values(db.events).filter(e => e.owner === u.name && e.active !== false && !e.secret).sort((a, c) => a.created - c.created).map(evOut).map(({ id: _, schedule, ...e }) => e) }); }
       if ((m = M('GET', /^\/api\/p\/([a-z0-9_-]+)\/([a-z0-9-]+)$/))) { const u = db.users[m[1]], ev = u && Object.values(db.events).find(e => e.owner === u.name && e.slug === m[2]); if (!ev || ev.active === false) return send(res, 404, { error: 'This event is not available.' });
+        { const o = url.searchParams.get('once'); if (o) { const k = (db.onces || {})[o]; if (!k || k.event !== ev.id) return send(res, 404, { error: 'This one-time link is not valid.' }); if (k.used) return send(res, 410, { error: 'This one-time link has already been used to book.' }); } }
         const { schedule, ...e } = evOut(ev); return send(res, 200, { host: { name: u.name, display: u.display || u.name, color: u.color || '#0b6e4f', avatar: u.avatar || '', tz: u.tz }, branding: planOf(u) === 'free', event: e }); }
       if ((m = M('GET', /^\/api\/p\/([a-z0-9_-]+)\/([a-z0-9-]+)\/slots$/))) { const u = db.users[m[1]], ev = u && Object.values(db.events).find(e => e.owner === u.name && e.slug === m[2]); if (!ev || ev.active === false) return send(res, 404, { error: 'Not available' });
         const from = +url.searchParams.get('from') || Date.now(), to = Math.min(+url.searchParams.get('to') || from + 35 * DAY, from + 45 * DAY); const ex = url.searchParams.get('reschedule');
@@ -230,6 +231,7 @@ const server = http.createServer(async (req, res) => {
       if ((m = M('POST', /^\/api\/p\/([a-z0-9_-]+)\/([a-z0-9-]+)\/book$/))) {
         if (limited('book:' + ip, 20, 36e5)) return send(res, 429, { error: 'Too many bookings from here. Try again later.' });
         const u = db.users[m[1]], ev = u && Object.values(db.events).find(e => e.owner === u.name && e.slug === m[2]); if (!ev || ev.active === false) return send(res, 404, { error: 'This event is not available.' });
+        const once = b.once ? (db.onces || {})[clean(b.once, 40)] : null; if (b.once && (!once || once.event !== ev.id || once.used)) return send(res, 410, { error: 'This one-time link has already been used to book.' });
         const name = clean(b.name, 80), email = clean(b.email, 120).toLowerCase(), start = Math.round(+b.start), tz = tzOk(b.tz) ? b.tz : u.tz || 'UTC';
         if (!name) return send(res, 400, { error: 'Please enter your name.' }); if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return send(res, 400, { error: 'Please enter a valid email.' });
         const answers = {}; for (const q of ev.questions || []) { const v = clean((b.answers || {})[q.id], 1000); if (q.required && !v) return send(res, 400, { error: `Please answer: ${q.label}` }); if (v) answers[q.label] = v; }
@@ -237,7 +239,7 @@ const server = http.createServer(async (req, res) => {
         const free = await slotsAll(ev, start - 1, start + 1, old && old.id); if (!free.includes(start)) return send(res, 409, { error: 'Sorry, that time was just taken. Please pick another.' });
         const host = ev.kind === 'roundrobin' ? await pickHost(ev, start, old && old.id) : u.name; if (!host) return send(res, 409, { error: 'Sorry, that time was just taken. Please pick another.' });
         const bk = { id: id(8), token: id(12), event: ev.id, owner: host, ...(ev.kind === 'collective' ? { cohosts: teamHosts(ev).filter(n => n !== u.name) } : {}), ...(b.form ? { form: clean(b.form, 20) } : {}), start, end: start + ev.duration * MIN, status: 'confirmed', created: Date.now(), invitee: { name, email, tz, notes: clean(b.notes, 1000), phone: clean(b.phone, 40), location: clean(b.location, 200), answers } };
-        bk.manage = base(req) + '/booking/' + bk.id + '?t=' + bk.token; db.bookings[bk.id] = bk;
+        bk.manage = base(req) + '/booking/' + bk.id + '?t=' + bk.token; db.bookings[bk.id] = bk; if (once) { once.used = Date.now(); once.booking = bk.id; bk.once = true; }
         if (old) { old.status = 'cancelled'; old.reason = 'Rescheduled'; old.rescheduledTo = bk.id; bk.rescheduledFrom = old.id; bk.seq = (old.seq || 0) + 1; }
         save(); notifyBooked(bk, req, old ? 'rescheduled' : 'new'); if (!old) flowsFor(bk, 'booked').forEach(w => runWorkflow(w, bk));
         return send(res, 200, { booking: { ...bOut(bk), manage: bk.manage, token: bk.token }, emailed: !!RESEND });
@@ -299,6 +301,12 @@ const server = http.createServer(async (req, res) => {
       if ((m = M('DELETE', /^\/api\/events\/([\w-]+)$/))) { const e = db.events[m[1]]; if (!e || e.owner !== me.name) return send(res, 404, { error: 'Event type not found' }); delete db.events[m[1]]; save(); return send(res, 200, { ok: true }); }
 
       // ----- availability -----
+      // Single-use links (like Calendly's one-off links): a private link to an event that works for one booking only
+      if ((m = M('POST', /^\/api\/events\/([\w-]+)\/once$/))) { const e = db.events[m[1]]; if (!e || e.owner !== me.name) return send(res, 404, { error: 'Not found' });
+        db.onces = db.onces || {}; const t = id(14); db.onces[t] = { token: t, event: e.id, owner: me.name, created: Date.now(), note: clean(b.note, 80), used: null }; save();
+        return send(res, 200, { url: base(req) + '/' + me.name + '/' + e.slug + '?once=' + t, link: db.onces[t] }); }
+      if ((m = M('GET', /^\/api\/events\/([\w-]+)\/once$/))) { const e = db.events[m[1]]; if (!e || e.owner !== me.name) return send(res, 404, { error: 'Not found' });
+        return send(res, 200, { links: Object.values(db.onces || {}).filter(x => x.event === e.id).sort((a, c) => c.created - a.created).slice(0, 30).map(x => ({ ...x, url: base(req) + '/' + me.name + '/' + e.slug + '?once=' + x.token })) }); }
       if (M('GET', '/api/schedules')) return send(res, 200, { schedules: Object.values(db.schedules).filter(s => s.owner === me.name) });
       if (M('POST', '/api/schedules') || (m = M('PUT', /^\/api\/schedules\/([\w-]+)$/))) { const s = m ? db.schedules[m[1]] : null; if (m && (!s || s.owner !== me.name)) return send(res, 404, { error: 'Schedule not found' });
         if (!s && Object.values(db.schedules).filter(x => x.owner === me.name).length >= 20) return send(res, 400, { error: 'That is a lot of schedules.' });

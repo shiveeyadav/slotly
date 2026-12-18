@@ -92,7 +92,8 @@ async function eventTypes() {
   $('#newev').onclick = () => go('/app/events/new');
   $$('[data-cp]').forEach(b => b.onclick = () => copy(myLink() + '/' + b.dataset.cp));
   $$('[data-tg]').forEach(i => i.onchange = async () => { const e = events.find(x => x.id === i.dataset.tg); try { await api('events/' + e.id, { method: 'PUT', body: { ...e, active: i.checked } }); e.active = i.checked; i.closest('.evc').classList.toggle('off', !i.checked); } catch (er) { i.checked = !i.checked; er.needPlan ? planNudge(er.message) : toast(er.message); } });
-  $$('[data-more]').forEach(b => b.onclick = () => { const e = events.find(x => x.id === b.dataset.more); modal(`<h3>${esc(e.title)}</h3><div class="row"><button class="btn" id="mdup">⧉ Duplicate</button><button class="btn danger" id="mdel">🗑 Delete</button><button class="btn" id="memb">&lt;/&gt; Embed</button></div>`);
+  $$('[data-more]').forEach(b => b.onclick = () => { const e = events.find(x => x.id === b.dataset.more); modal(`<h3>${esc(e.title)}</h3><div class="row"><button class="btn" id="mdup">⧉ Duplicate</button><button class="btn danger" id="mdel">🗑 Delete</button><button class="btn" id="memb">&lt;/&gt; Embed</button><button class="btn" id="monce">🔗 Single-use link</button></div>`);
+    $('#monce').onclick = () => onceLinks(e);
     $('#mdup').onclick = async () => { try { await api('events', { body: { ...e, title: e.title + ' (copy)', slug: e.slug + '-copy', active: false } }); closeModal(); eventTypes(); } catch (er) { toast(er.message); } };
     $('#mdel').onclick = async () => { if (!confirm('Delete this event type? Booked meetings stay.')) return; await api('events/' + e.id, { method: 'DELETE' }); closeModal(); eventTypes(); };
     $('#memb').onclick = () => { closeModal(); go('/app/integrations?ev=' + e.slug); }; });
@@ -223,7 +224,8 @@ function notFound(msg) { $('#root').innerHTML = `<div class="pub"><div class="ca
 
 // ---------- public: booking flow ----------
 async function booking(name, slug) {
-  let d; try { d = await api(`p/${name}/${slug}`); } catch (e) { return notFound(e.message); }
+  const once = new URLSearchParams(location.search).get('once') || '';
+  let d; try { d = await api(`p/${name}/${slug}${once ? '?once=' + encodeURIComponent(once) : ''}`); } catch (e) { return notFound(e.message); }
   const ev = d.event, host = d.host, q = new URLSearchParams(location.search), resch = q.get('reschedule'), rtok = q.get('t');
   document.documentElement.style.setProperty('--brand', host.color);
   let tz = localStorage.getItem('sl_tz') || myTz(); if (!TZS.includes(tz)) tz = myTz();
@@ -267,7 +269,7 @@ async function booking(name, slug) {
       $('#back').onclick = () => { step = 'pick'; draw(); };
       $('#bf').onsubmit = async e => { e.preventDefault(); $('#bgo').disabled = true; $('#berr').textContent = '';
         const answers = {}; (ev.questions || []).forEach(qq => answers[qq.id] = $('#q_' + qq.id).value);
-        try { const r = await api(`p/${name}/${slug}/book`, { body: { name: $('#bn').value, email: $('#be').value, start: selTime, tz, notes: $('#bnotes').value, phone: $('#bp') ? $('#bp').value : '', location: $('#bl') ? $('#bl').value : '', answers, form: new URLSearchParams(location.search).get('form') || '', ...(old ? { reschedule: resch, token: rtok } : {}) } });
+        try { const r = await api(`p/${name}/${slug}/book`, { body: { once: once || undefined, name: $('#bn').value, email: $('#be').value, start: selTime, tz, notes: $('#bnotes').value, phone: $('#bp') ? $('#bp').value : '', location: $('#bl') ? $('#bl').value : '', answers, form: new URLSearchParams(location.search).get('form') || '', ...(old ? { reschedule: resch, token: rtok } : {}) } });
           step = 'done'; window._bk = r; draw(); } catch (er) { $('#berr').textContent = er.message; $('#bgo').disabled = false; if (er.status === 409) { loaded = {}; all = []; await load(view.y, view.m); setTimeout(() => { step = 'pick'; selTime = null; draw(); }, 1500); } } };
       $('#bn').focus();
     } else {
@@ -399,6 +401,17 @@ async function publicForm(name, slug) {
   $('#pf').onsubmit = async e => { e.preventDefault(); const answers = {}; F.questions.forEach(q => { answers[q.id] = q.type === 'select' ? (($(`[name="pq_${q.id}"]:checked`) || {}).value || '') : $('#pq_' + q.id).value; }); $('#pgo').disabled = true;
     try { const r = await fetch(`/api/f/${name}/${slug}`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ answers }) }), j = await r.json(); if (!r.ok) throw new Error(j.error);
       if (j.action.type === 'event') return go(j.action.value); if (j.action.type === 'url') { location.href = j.action.value; return; } $('#pf').hidden = true; $('#pmsg').innerHTML = `<div class="done"><div class="ok">✓</div><p>${esc(j.action.value)}</p></div>`; } catch (er) { $('#perr').textContent = er.message; $('#pgo').disabled = false; } };
+}
+// single-use links: each one books once, then stops working (like Calendly's one-off links)
+async function onceLinks(e) {
+  const draw = async () => { let L = []; try { L = (await api('events/' + e.id + '/once')).links; } catch (er) { return toast(er.message); }
+    modal(`<h3>🔗 Single-use links · ${esc(e.title)}</h3><p class="dim small">Send one to a person: they can book one meeting with it, then the link stops working. Handy for VIPs and secret events.</p>
+      <div class="row"><input id="onote" placeholder="Who is it for? (optional)" maxlength="80"><button class="btn go" id="onew">Create link</button></div>
+      <div class="olist">${L.map(x => `<div class="oli ${x.used ? 'used' : ''}"><div><b>${esc(x.note || 'Single-use link')}</b><small class="dim">${x.used ? 'Used ' + new Date(x.used).toLocaleDateString() : 'Not used yet · made ' + new Date(x.created).toLocaleDateString()}</small></div>${x.used ? '<span class="pill">Used</span>' : `<button class="btn small" data-oc="${esc(x.url)}">Copy</button>`}</div>`).join('') || '<p class="dim">No single-use links yet.</p>'}</div>
+      <div class="row"><button class="btn ghost" id="ox">Close</button></div>`);
+    $('#ox').onclick = closeModal; $$('[data-oc]').forEach(b => b.onclick = () => copy(b.dataset.oc));
+    $('#onew').onclick = async () => { try { const r = await api('events/' + e.id + '/once', { body: { note: $('#onote').value } }); copy(r.url); toast('Link copied: it works for one booking'); draw(); } catch (er) { toast(er.message); } }; };
+  draw();
 }
 async function route() {
   const p = location.pathname; closeModal(); scrollTo(0, 0); let m;
