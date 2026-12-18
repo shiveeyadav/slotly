@@ -58,7 +58,7 @@ function authPage(isNew) {
 }
 
 // ---------- host app ----------
-const NAV = [['/app', '📅', 'Meetings'], ['/app/events', '🔗', 'Event types'], ['/app/availability', '🕘', 'Availability'], ['/app/integrations', '🧩', 'Calendar & embed'], ['/app/settings', '⚙️', 'Settings'], ['/app/billing', '💳', 'Plan & billing']];
+const NAV = [['/app', '📅', 'Meetings'], ['/app/events', '🔗', 'Event types'], ['/app/availability', '🕘', 'Availability'], ['/app/routing', '🧭', 'Routing forms'], ['/app/workflows', '⚡', 'Workflows'], ['/app/team', '👥', 'Team'], ['/app/analytics', '📊', 'Analytics'], ['/app/integrations', '🧩', 'Calendar & embed'], ['/app/settings', '⚙️', 'Settings'], ['/app/billing', '💳', 'Plan & billing']];
 const myLink = () => location.origin + '/' + me.name;
 function shell(inner, active) {
   $('#root').innerHTML = `<div class="shell"><nav class="side" id="side" aria-label="Main"><a class="brand" href="/app" data-nav><img src="/icon.svg" width="28" height="28" alt="">Slotly</a>
@@ -75,7 +75,7 @@ async function meetings() {
   const draw = () => { $$('.tabs button').forEach(b => b.classList.toggle('on', +b.dataset.tab === tab));
     const now = Date.now(), list = bookings.filter(b => tab === 2 ? b.status === 'cancelled' : b.status === 'confirmed' && (tab === 0 ? b.end > now : b.end <= now)); if (tab === 1) list.reverse();
     let last = ''; $('#ml').innerHTML = list.map(b => { const d = fDay(b.start, me.tz); const head = d !== last ? `<div class="day">${d.toUpperCase()}</div>` : ''; last = d;
-      return head + `<div class="meet ${b.status === 'cancelled' ? 'cx' : ''}"><div class="t"><span class="dot" style="background:${b.color || '#0b6e4f'}"></span>${fTime(b.start, me.tz)} – ${fTime(b.end, me.tz)}</div><div><b>${esc(b.invitee.name)}</b><br><span class="dim">Event type <b>${esc(b.eventTitle || '')}</b></span></div>
+      return head + `<div class="meet ${b.status === 'cancelled' ? 'cx' : ''}"><div class="t"><span class="dot" style="background:${b.color || '#0b6e4f'}"></span>${fTime(b.start, me.tz)} – ${fTime(b.end, me.tz)}</div><div><b>${esc(b.invitee.name)}</b><br><span class="dim">Event type <b>${esc(b.eventTitle || '')}</b>${b.hostUser && b.hostUser !== me.name ? ` · host <b>${esc(b.hostName)}</b>` : ''}${b.cohosts && b.cohosts.length ? ` · with ${b.cohosts.map(esc).join(', ')}` : ''}</span></div>
         <div class="row">${b.status === 'confirmed' && b.end > now ? `<button class="btn small" data-cx="${b.id}">Cancel</button>` : ''}</div>
         <details><summary>Details</summary><p><b>Email</b> ${esc(b.invitee.email)}<br><b>Location</b> ${esc(b.location || '—')}<br><b>Invitee time zone</b> ${esc(b.invitee.tz || '')}${b.invitee.phone ? `<br><b>Phone</b> ${esc(b.invitee.phone)}` : ''}${b.invitee.notes ? `<br><b>Notes</b> ${esc(b.invitee.notes)}` : ''}${Object.entries(b.invitee.answers || {}).map(([k, v]) => `<br><b>${esc(k)}</b> ${esc(v)}`).join('')}${b.reason ? `<br><b>Cancel reason</b> ${esc(b.reason)}` : ''}<br><span class="dim small">Booked ${fDay(b.created, me.tz, { month: 'short', day: 'numeric' })}</span></p>
         ${b.status === 'confirmed' ? `<button class="btn small" data-cp="${esc(b.manage)}">Copy reschedule link</button>` : ''}</details></div>`; }).join('') || `<div class="empty">${tab === 0 ? 'No upcoming meetings yet. Share your link to get booked!' : tab === 1 ? 'No past meetings.' : 'No cancelled meetings.'}</div>`;
@@ -117,6 +117,8 @@ async function eventEditor(eid) {
       <div><label class="lab" for="eba">Buffer after</label><select id="eba">${[0, 5, 10, 15, 30, 45, 60].map(v => `<option value="${v}" ${e.bufAfter === v ? 'selected' : ''}>${v ? v + ' min' : 'None'}</option>`).join('')}</select></div>
       <div><label class="lab" for="emax">Max meetings a day</label><input id="emax" type="number" min="0" max="100" value="${e.maxPerDay}"><p class="hint">0 = no limit</p></div>
       <div><label class="lab" for="einc">Start times every</label><select id="einc">${[[0, 'Event length'], [10, '10 min'], [15, '15 min'], [20, '20 min'], [30, '30 min'], [60, '60 min']].map(([v, n]) => `<option value="${v}" ${e.increment === v ? 'selected' : ''}>${n}</option>`).join('')}</select></div></div></div>
+    <div class="card" id="ehostcard"><h3>Who hosts?</h3><div class="fgrid"><div><label class="lab" for="ekind">Type</label><select id="ekind"><option value="solo" ${(e.kind || 'solo') === 'solo' ? 'selected' : ''}>Just me</option><option value="roundrobin" ${e.kind === 'roundrobin' ? 'selected' : ''}>Round robin: the team takes turns</option><option value="collective" ${e.kind === 'collective' ? 'selected' : ''}>Collective: the whole team together</option></select>
+      <p class="hint" id="ekindh"></p></div><div id="ehosts"></div></div></div>
     <div class="card"><h3>Questions for invitees</h3><p class="hint">Name and email are always asked. Add your own:</p><div class="qs" id="eqs"></div><button class="btn small" id="eqadd">＋ Add a question</button></div>
     <div class="card"><h3>More options</h3><div class="fgrid"><div><label class="lab" for="eseats">Seats per time slot</label><input id="eseats" type="number" min="1" max="500" value="${e.seats}"><p class="hint">More than 1 makes it a group event (class, webinar).</p></div>
       <div><label class="lab">&nbsp;</label><label class="row"><input type="checkbox" id="esec" ${e.secret ? 'checked' : ''}> Secret: only people with the link can book (hidden on your page)</label><label class="row"><input type="checkbox" id="erem" ${e.reminders ? 'checked' : ''}> E-mail reminders 24 h and 1 h before</label></div></div></div>`, '/app/events');
@@ -130,9 +132,14 @@ async function eventEditor(eid) {
   const drawQ = () => { $('#eqs').innerHTML = qs.map((q, i) => `<div class="q"><input type="text" value="${esc(q.label)}" data-ql="${i}" maxlength="120" placeholder="Question" aria-label="Question"><select data-qt="${i}" aria-label="Answer type">${[['text', 'Short answer'], ['textarea', 'Long answer'], ['phone', 'Phone number']].map(([v, n]) => `<option value="${v}" ${q.type === v ? 'selected' : ''}>${n}</option>`).join('')}</select><label class="small row" style="gap:4px"><input type="checkbox" data-qr="${i}" ${q.required ? 'checked' : ''}> Required</label><button class="btn small ghost" data-qd="${i}" aria-label="Remove">✕</button></div>`).join('');
     $$('[data-ql]').forEach(x => x.oninput = () => qs[+x.dataset.ql].label = x.value); $$('[data-qt]').forEach(x => x.onchange = () => qs[+x.dataset.qt].type = x.value); $$('[data-qr]').forEach(x => x.onchange = () => qs[+x.dataset.qr].required = x.checked); $$('[data-qd]').forEach(x => x.onclick = () => { qs.splice(+x.dataset.qd, 1); drawQ(); }); };
   drawQ(); $('#eqadd').onclick = () => { qs.push({ label: '', type: 'text', required: false }); drawQ(); };
+  let team = null; try { team = (await api('team')).team; } catch (_) {} let hosts = [...(e.hosts || [])];
+  const kindDraw = () => { const k = $('#ekind').value; $('#ekindh').textContent = { solo: 'Only you take these meetings.', roundrobin: 'Each booking goes to whoever is free, spreading meetings evenly across the team.', collective: 'Shows only times when everyone is free, and invites the whole team.' }[k] + (k !== 'solo' && me.plan !== 'teams' ? ' Team events are part of the Teams plan.' : '');
+    const act = team ? team.members.filter(x => x.status === 'active') : []; $('#ehosts').innerHTML = k === 'solo' ? '' : act.length ? `<label class="lab">Hosts</label><label class="row"><input type="checkbox" checked disabled> ${esc(me.display)} (you)</label>${act.map(x => `<label class="row"><input type="checkbox" data-h="${x.name}" ${!hosts.length || hosts.includes(x.name) ? 'checked' : ''}> ${esc(x.display)}</label>`).join('')}` : `<p class="hint">Add people on the <a href="/app/team" data-nav>Team</a> page first.</p>`;
+    $$('[data-h]').forEach(c => c.onchange = () => { hosts = [me.name, ...$$('[data-h]').filter(x => x.checked).map(x => x.dataset.h)]; }); };
+  $('#ekind').onchange = kindDraw; kindDraw();
   $('#esave').onclick = async () => {
     const body = { title: $('#et').value, slug: $('#eslug').value, duration: +$('#edurc').value, description: $('#edesc').value, color, location: { type: $('#eloc').value, value: $('#elocv').value }, schedule: $('#esch').value, window: +$('#ewin').value, notice: +$('#enot').value,
-      bufBefore: +$('#ebb').value, bufAfter: +$('#eba').value, maxPerDay: +$('#emax').value, increment: +$('#einc').value, questions: qs, seats: +$('#eseats').value, secret: $('#esec').checked, reminders: $('#erem').checked, active: e.active };
+      bufBefore: +$('#ebb').value, bufAfter: +$('#eba').value, maxPerDay: +$('#emax').value, increment: +$('#einc').value, questions: qs, seats: +$('#eseats').value, secret: $('#esec').checked, reminders: $('#erem').checked, active: e.active, kind: $('#ekind').value, hosts: hosts.length ? hosts : [] };
     try { await api(eid === 'new' ? 'events' : 'events/' + eid, { method: eid === 'new' ? 'POST' : 'PUT', body }); toast('Saved'); go('/app/events'); } catch (er) { er.needPlan ? planNudge(er.message) : toast(er.message, 4000); }
   };
 }
@@ -251,8 +258,8 @@ async function booking(name, slug) {
     } else if (step === 'form') {
       const L = ev.location || {};
       root.innerHTML = `<div class="pub ${EMBED ? 'emb' : ''}">${banner}<div class="bk">${info()}<div class="form"><button class="btn small ghost" id="back">← Back</button><h2 style="font-family:var(--f);font-weight:800;font-size:20px;margin-top:10px">Enter details</h2>
-        <form id="bf"><label class="lab" for="bn">Name *</label><input id="bn" type="text" maxlength="80" required autocomplete="name" value="${esc(old ? old.booking.invitee.name : '')}">
-        <label class="lab" for="be">Email *</label><input id="be" type="email" maxlength="120" required autocomplete="email" value="${esc(old ? old.booking.invitee.email : '')}">
+        <form id="bf"><label class="lab" for="bn">Name *</label><input id="bn" type="text" maxlength="80" required autocomplete="name" value="${esc(old ? old.booking.invitee.name : (new URLSearchParams(location.search).get('name') || ''))}">
+        <label class="lab" for="be">Email *</label><input id="be" type="email" maxlength="120" required autocomplete="email" value="${esc(old ? old.booking.invitee.email : (new URLSearchParams(location.search).get('email') || ''))}">
         ${L.type === 'phone' && !L.value ? '<label class="lab" for="bp">Phone number *</label><input id="bp" type="tel" maxlength="40" required autocomplete="tel">' : ''}${L.type === 'ask' ? '<label class="lab" for="bl">Where should we meet? *</label><input id="bl" type="text" maxlength="200" required>' : ''}
         ${(ev.questions || []).map(qq => `<label class="lab" for="q_${qq.id}">${esc(qq.label)}${qq.required ? ' *' : ''}</label>${qq.type === 'textarea' ? `<textarea id="q_${qq.id}" rows="3" ${qq.required ? 'required' : ''}></textarea>` : `<input id="q_${qq.id}" type="${qq.type === 'phone' ? 'tel' : 'text'}" ${qq.required ? 'required' : ''}>`}`).join('')}
         <label class="lab" for="bnotes">Please share anything that will help prepare for our meeting.</label><textarea id="bnotes" rows="3" maxlength="1000"></textarea>
@@ -260,7 +267,7 @@ async function booking(name, slug) {
       $('#back').onclick = () => { step = 'pick'; draw(); };
       $('#bf').onsubmit = async e => { e.preventDefault(); $('#bgo').disabled = true; $('#berr').textContent = '';
         const answers = {}; (ev.questions || []).forEach(qq => answers[qq.id] = $('#q_' + qq.id).value);
-        try { const r = await api(`p/${name}/${slug}/book`, { body: { name: $('#bn').value, email: $('#be').value, start: selTime, tz, notes: $('#bnotes').value, phone: $('#bp') ? $('#bp').value : '', location: $('#bl') ? $('#bl').value : '', answers, ...(old ? { reschedule: resch, token: rtok } : {}) } });
+        try { const r = await api(`p/${name}/${slug}/book`, { body: { name: $('#bn').value, email: $('#be').value, start: selTime, tz, notes: $('#bnotes').value, phone: $('#bp') ? $('#bp').value : '', location: $('#bl') ? $('#bl').value : '', answers, form: new URLSearchParams(location.search).get('form') || '', ...(old ? { reschedule: resch, token: rtok } : {}) } });
           step = 'done'; window._bk = r; draw(); } catch (er) { $('#berr').textContent = er.message; $('#bgo').disabled = false; if (er.status === 409) { loaded = {}; all = []; await load(view.y, view.m); setTimeout(() => { step = 'pick'; selTime = null; draw(); }, 1500); } } };
       $('#bn').focus();
     } else {
@@ -290,6 +297,109 @@ async function manage(bid) {
 }
 
 // ---------- router ----------
+
+// ---------- analytics ----------
+async function analytics(days = 90) {
+  shell(`<div class="row between"><h1>Analytics</h1><select id="adays" aria-label="Period" style="width:auto">${[[30, 'Last 30 days'], [90, 'Last 90 days'], [365, 'Last 12 months']].map(([v, n]) => `<option value="${v}" ${v === days ? 'selected' : ''}>${n}</option>`).join('')}</select></div><div id="an"><p class="dim">Loading…</p></div>`, '/app/analytics');
+  const a = await api('analytics?days=' + days); $('#adays').onchange = e => analytics(+e.target.value);
+  const bar = (n, max) => `<i style="width:${max && n ? Math.max(3, n / max * 100) : 0}%"></i>`, mx = arr => Math.max(1, ...arr), WD = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
+  const kpi = [['Meetings booked', a.total], ['Upcoming', a.upcoming], ['Completed', a.completed], ['Cancelled', a.cancelled], ['Rescheduled', a.rescheduled], ['No-shows', a.noShow]];
+  const hrs = a.byHour.map((n, h) => ({ h, n })).filter(x => x.n), hm = mx(a.byHour);
+  $('#an').innerHTML = `<div class="kpis">${kpi.map(([k, v]) => `<div class="kpi"><b>${v}</b><span>${k}</span></div>`).join('')}</div>
+    <div class="agrid"><div class="card"><h3>Bookings per week</h3>${a.byWeek.length ? `<div class="cols">${a.byWeek.map(w => `<div class="col"><div class="cb"><i style="height:${w.n / mx(a.byWeek.map(x => x.n)) * 100}%"></i></div><b>${w.n}</b><span>${new Date(w.w).toLocaleDateString('en-GB', { day: 'numeric', month: 'short' })}</span></div>`).join('')}</div>` : '<p class="dim">No bookings yet in this period.</p>'}</div>
+    <div class="card"><h3>Popular event types</h3>${a.byEvent.map(x => `<div class="hb"><span><span class="dot" style="background:${x.color}"></span>${esc(x.title)}</span>${bar(x.n, a.byEvent[0].n)}<b>${x.n}</b></div>`).join('') || '<p class="dim">Nothing yet.</p>'}</div>
+    <div class="card"><h3>Busiest days</h3>${a.byWeekday.map((x, i) => `<div class="hb"><span>${WD[i]}</span>${bar(x.n, mx(a.byWeekday.map(y => y.n)))}<b>${x.n}</b></div>`).join('')}</div>
+    <div class="card"><h3>Popular start times</h3><p class="hint">In your time zone (${esc(me.tz)})</p>${hrs.map(x => `<div class="hb"><span>${String(x.h).padStart(2, '0')}:00</span>${bar(x.n, hm)}<b>${x.n}</b></div>`).join('') || '<p class="dim">Nothing yet.</p>'}</div>
+    ${a.byHost.length > 1 ? `<div class="card"><h3>Meetings per host</h3>${a.byHost.map(x => `<div class="hb"><span>${esc(x.name)}</span>${bar(x.n, mx(a.byHost.map(y => y.n)))}<b>${x.n}</b></div>`).join('')}</div>` : ''}
+    ${a.forms.length ? `<div class="card"><h3>Routing forms</h3>${a.forms.map(f => `<div class="hb"><span>${esc(f.title)}</span><span class="dim">${f.submits} answered · ${f.booked} booked · ${f.submits ? Math.round(f.booked / f.submits * 100) : 0}% conversion</span></div>`).join('')}</div>` : ''}</div>`;
+}
+
+// ---------- workflows ----------
+const WF_TPL = [
+  { name: 'Thank-you e-mail after the meeting', when: 'after', minutes: 60, to: 'invitee', subject: 'Thanks for meeting, {{invitee_first}}!', body: 'Hi {{invitee_first}},\n\nThanks for your time today in our {{event}}. If you want to talk again, you can book here: {{book_again}}\n\n{{host}}' },
+  { name: 'Get ready: 2 hours before', when: 'before', minutes: 120, to: 'invitee', subject: 'Starting soon: {{event}} with {{host}}', body: 'Hi {{invitee_first}},\n\nWe meet at {{time}}.\nWhere: {{location}}\n\nNeed to change it? {{manage_link}}' },
+  { name: 'Text-style nudge 15 minutes before', when: 'before', minutes: 15, to: 'invitee', subject: '{{event}} in 15 minutes', body: 'See you in 15 minutes, {{invitee_first}}! Join here: {{location}}' },
+  { name: 'Tell me when someone books', when: 'booked', minutes: 0, to: 'host', subject: 'New booking: {{invitee_name}}', body: '{{invitee_name}} ({{invitee_email}}) booked {{event}} for {{host_time}}.' },
+  { name: 'Win them back after a cancellation', when: 'cancelled', minutes: 0, to: 'invitee', subject: 'Sorry we missed you, {{invitee_first}}', body: 'Hi {{invitee_first}},\n\nNo problem about cancelling. Pick another time whenever it suits you: {{book_again}}\n\n{{host}}' }];
+const whenTxt = w => w.when === 'booked' ? 'right after someone books' : w.when === 'cancelled' ? 'when a meeting is cancelled' : `${durTxt(w.minutes)} ${w.when} the meeting`;
+async function workflows() {
+  shell(`<div class="row between"><h1>Workflows</h1><button class="btn go" id="wnew">＋ New workflow</button></div><p class="dim">Your own e-mails, sent automatically before or after meetings.${INFO.email ? '' : ' <b>E-mail sending is not switched on yet on this server.</b>'}</p><div id="wl"><p class="dim">Loading…</p></div>`, '/app/workflows');
+  const [{ workflows: list }, { events }] = await Promise.all([api('workflows'), api('events')]);
+  const draw = () => { $('#wl').innerHTML = (list.length ? list.map(w => `<div class="card wf"><div><b>${esc(w.name)}</b><p class="dim small">⚡ ${esc(whenTxt(w))} · to ${w.to === 'host' ? 'you' : 'the invitee'} · ${w.events.length ? w.events.length + ' event type(s)' : 'all event types'} · sent ${w.sent || 0}×</p></div><div class="row"><label class="row small"><input type="checkbox" data-wa="${w.id}" ${w.active ? 'checked' : ''}> On</label><button class="btn small" data-we="${w.id}">Edit</button><button class="btn small danger" data-wd="${w.id}">Delete</button></div></div>`).join('') : '<div class="empty">No workflows yet. Start from one of these:</div>')
+    + `<h3 style="margin-top:22px">Templates</h3><div class="tgrid">${WF_TPL.map((t, i) => `<button class="card tpl" data-wt="${i}"><b>${esc(t.name)}</b><span class="dim small">⚡ ${esc(whenTxt(t))}</span></button>`).join('')}</div>`;
+    $$('[data-wt]').forEach(b => b.onclick = () => edit({ ...WF_TPL[+b.dataset.wt], events: [], active: true }));
+    $$('[data-we]').forEach(b => b.onclick = () => edit(list.find(w => w.id === b.dataset.we)));
+    $$('[data-wd]').forEach(b => b.onclick = async () => { if (!confirm('Delete this workflow?')) return; await api('workflows/' + b.dataset.wd, { method: 'DELETE' }); list.splice(list.findIndex(w => w.id === b.dataset.wd), 1); draw(); });
+    $$('[data-wa]').forEach(c => c.onchange = async () => { const w = list.find(x => x.id === c.dataset.wa); try { Object.assign(w, await api('workflows/' + w.id, { method: 'PUT', body: { ...w, active: c.checked } })); } catch (e) { e.needPlan ? planNudge(e.message) : toast(e.message); } }); };
+  const edit = w => { modal(`<h3>${w.id ? 'Edit workflow' : 'New workflow'}</h3><label class="lab" for="wn">Name</label><input id="wn" value="${esc(w.name || '')}" maxlength="80">
+    <div class="fgrid"><div><label class="lab" for="ww">When</label><select id="ww">${[['before', 'Before the meeting'], ['after', 'After the meeting'], ['booked', 'Right after booking'], ['cancelled', 'When cancelled']].map(([v, n]) => `<option value="${v}" ${w.when === v ? 'selected' : ''}>${n}</option>`).join('')}</select></div>
+    <div><label class="lab" for="wm">How long</label><select id="wm">${[[0, 'Straight away'], [15, '15 minutes'], [30, '30 minutes'], [60, '1 hour'], [120, '2 hours'], [1440, '1 day'], [2880, '2 days'], [10080, '1 week']].map(([v, n]) => `<option value="${v}" ${+w.minutes === v ? 'selected' : ''}>${n}</option>`).join('')}</select></div>
+    <div><label class="lab" for="wt">Send to</label><select id="wt"><option value="invitee">The invitee</option><option value="host" ${w.to === 'host' ? 'selected' : ''}>Me</option></select></div></div>
+    <label class="lab">Event types</label><div class="row" style="flex-wrap:wrap">${events.map(ev => `<label class="row small"><input type="checkbox" data-wev="${ev.id}" ${!w.events.length || w.events.includes(ev.id) ? 'checked' : ''}> ${esc(ev.title)}</label>`).join('')}</div>
+    <label class="lab" for="ws">Subject</label><input id="ws" value="${esc(w.subject || '')}" maxlength="150"><label class="lab" for="wb">Message</label><textarea id="wb" rows="7" maxlength="4000">${esc(w.body || '')}</textarea>
+    <p class="hint">You can use: ${['invitee_name', 'invitee_first', 'event', 'time', 'location', 'host', 'manage_link', 'book_again'].map(v => `<code>{{${v}}}</code>`).join(' ')}</p>
+    <div class="row"><button class="btn go" id="wsv">Save workflow</button><button class="btn" id="wx">Cancel</button></div>`);
+    $('#wx').onclick = closeModal; $('#wsv').onclick = async () => { const evs = $$('[data-wev]'), sel = evs.filter(c => c.checked).map(c => c.dataset.wev);
+      const body = { name: $('#wn').value, when: $('#ww').value, minutes: +$('#wm').value, to: $('#wt').value, subject: $('#ws').value, body: $('#wb').value, events: sel.length === evs.length ? [] : sel, active: w.active !== false };
+      try { const r = await api(w.id ? 'workflows/' + w.id : 'workflows', { method: w.id ? 'PUT' : 'POST', body }); if (w.id) Object.assign(list.find(x => x.id === w.id), r); else list.push(r); closeModal(); toast('Workflow saved'); draw(); } catch (e) { closeModal(); e.needPlan ? planNudge(e.message) : toast(e.message, 4000); } }; };
+  draw();
+}
+
+// ---------- team ----------
+async function teamPage() {
+  shell(`<h1>Team</h1><p class="dim">Invite colleagues to share round robin and collective event types, like a sales or support team.</p><div id="tm"><p class="dim">Loading…</p></div>`, '/app/team');
+  const draw = async () => { const { team, memberOf } = await api('team');
+    $('#tm').innerHTML = `${memberOf.length ? `<div class="card"><h3>Teams you were invited to</h3>${memberOf.map(t => `<div class="row between tmr"><span><b>${esc(t.name)}</b> <span class="dim">by ${esc(t.ownerDisplay)}</span></span><span class="row">${t.status === 'invited' ? `<button class="btn small go" data-acc="${t.owner}">Accept</button>` : '<span class="pill">Member</span>'}<button class="btn small" data-lv="${t.owner}">${t.status === 'invited' ? 'Decline' : 'Leave'}</button></span></div>`).join('')}</div>` : ''}
+      <div class="card"><h3>${team ? esc(team.name) : 'Your team'}</h3>${team ? `<div class="row"><input id="tin" placeholder="Their Slotly link name, e.g. maria" maxlength="60"><button class="btn go" id="tadd">Invite</button></div>
+        ${team.members.length ? team.members.map(x => `<div class="row between tmr"><span><b>${esc(x.display)}</b> <span class="dim">/${esc(x.name)}</span></span><span class="row"><span class="pill ${x.status === 'active' ? 'ok' : ''}">${x.status === 'active' ? 'Active' : 'Invited'}</span><button class="btn small" data-rm="${x.name}">Remove</button></span></div>`).join('') : '<p class="hint">No members yet. They need a free Slotly account, then they accept your invite on their Team page.</p>'}
+        <p class="hint" style="margin-top:12px">Next: open an event type and choose <b>Round robin</b> or <b>Collective</b> under "Who hosts?".</p>`
+        : `<label class="lab" for="tnm">Team name</label><div class="row"><input id="tnm" placeholder="e.g. Sales team" maxlength="60"><button class="btn go" id="tmk">Create team</button></div>${me.plan !== 'teams' ? '<p class="hint">Teams are part of the Teams plan.</p>' : ''}`}</div>`;
+    $('#tmk') && ($('#tmk').onclick = async () => { try { await api('team', { body: { name: $('#tnm').value } }); draw(); } catch (e) { e.needPlan ? planNudge(e.message) : toast(e.message); } });
+    $('#tadd') && ($('#tadd').onclick = async () => { try { await api('team/invite', { body: { name: $('#tin').value } }); toast('Invitation sent'); draw(); } catch (e) { toast(e.message, 4000); } });
+    $$('[data-rm]').forEach(b => b.onclick = async () => { await api('team/remove', { body: { name: b.dataset.rm } }); draw(); });
+    $$('[data-acc]').forEach(b => b.onclick = async () => { await api('team/accept', { body: { owner: b.dataset.acc } }); toast('You joined the team'); draw(); });
+    $$('[data-lv]').forEach(b => b.onclick = async () => { await api('team/leave', { body: { owner: b.dataset.lv } }); draw(); }); };
+  draw();
+}
+
+// ---------- routing forms ----------
+async function routingForms() {
+  shell(`<div class="row between"><h1>Routing forms</h1><a class="btn go" href="/app/routing/new" data-nav>＋ New form</a></div><p class="dim">Ask a few questions first, then send each person to the right meeting, a web page or a message.</p><div id="fl"><p class="dim">Loading…</p></div>`, '/app/routing');
+  const { forms } = await api('forms');
+  $('#fl').innerHTML = forms.map(f => `<div class="card wf"><div><b>${esc(f.title)}</b><p class="dim small">${f.questions.length} question(s) · ${f.rules.length} rule(s) · answered ${(f.stats || {}).submits || 0}×</p><code class="small">${esc(location.host)}/f/${esc(me.name)}/${esc(f.slug)}</code></div><div class="row"><button class="btn small" data-fc="/f/${me.name}/${f.slug}">Copy link</button><a class="btn small" href="/f/${me.name}/${f.slug}" target="_blank" rel="noopener">View ↗</a><a class="btn small" href="/app/routing/${f.id}" data-nav>Edit</a></div></div>`).join('') || '<div class="empty">No routing forms yet.</div>';
+  $$('[data-fc]').forEach(b => b.onclick = () => copy(location.origin + b.dataset.fc));
+}
+async function formEditor(fid) {
+  const [{ forms }, { events }] = await Promise.all([api('forms'), api('events')]);
+  const f = fid === 'new' ? { title: 'Contact us', intro: 'Answer a couple of questions and we will find the right person for you.', questions: [{ id: 'n', label: 'Your name', type: 'name', required: true }, { id: 'e', label: 'Your work email', type: 'email', required: true }, { id: 'q1', label: 'What do you need?', type: 'select', options: ['A demo', 'Help with my account', 'Something else'], required: true }], rules: [], fallback: { type: 'message', value: 'Thanks! We will e-mail you soon.' } } : JSON.parse(JSON.stringify(forms.find(x => x.id === fid) || null));
+  if (!f) return go('/app/routing');
+  const actSel = (a, k) => `<select data-${k}t>${[['event', 'Book a meeting'], ['url', 'Open a web page'], ['message', 'Show a message']].map(([v, n]) => `<option value="${v}" ${a.type === v ? 'selected' : ''}>${n}</option>`).join('')}</select>${a.type === 'event' ? `<select data-${k}v>${events.map(ev => `<option value="${ev.id}" ${a.value === ev.id ? 'selected' : ''}>${esc(ev.title)}</option>`).join('')}</select>` : `<input data-${k}v value="${esc(a.value || '')}" placeholder="${a.type === 'url' ? 'https://…' : 'Message'}">`}`;
+  const draw = () => { shell(`<div class="row between"><h1>${fid === 'new' ? 'New routing form' : 'Edit routing form'}</h1><div class="row"><a class="btn" href="/app/routing" data-nav>Cancel</a>${fid !== 'new' ? '<button class="btn danger" id="fdel">Delete</button>' : ''}<button class="btn go" id="fsv">Save</button></div></div>
+    <div class="card"><label class="lab" for="ft">Title</label><input id="ft" value="${esc(f.title)}" maxlength="100"><label class="lab" for="fi">Intro</label><textarea id="fi" rows="2" maxlength="500">${esc(f.intro || '')}</textarea></div>
+    <div class="card"><h3>Questions</h3>${f.questions.map((q, i) => `<div class="fq"><input data-ql="${i}" value="${esc(q.label)}" placeholder="Question" maxlength="150"><select data-qt="${i}">${[['select', 'Choose one'], ['text', 'Short answer'], ['name', 'Name'], ['email', 'Email']].map(([v, n]) => `<option value="${v}" ${q.type === v ? 'selected' : ''}>${n}</option>`).join('')}</select><label class="row small"><input type="checkbox" data-qr="${i}" ${q.required ? 'checked' : ''}> Required</label><button class="btn small" data-qd="${i}" aria-label="Remove question">✕</button>
+      ${q.type === 'select' ? `<input data-qo="${i}" value="${esc((q.options || []).join(', '))}" placeholder="Answers, separated by commas" class="wide">` : ''}</div>`).join('')}<button class="btn small" id="fqa">＋ Add question</button></div>
+    <div class="card"><h3>Routing rules</h3><p class="hint">Checked from top to bottom; the first rule that matches wins.</p>${f.rules.map((r, i) => `<div class="fr">If <select data-rq="${i}">${f.questions.map(q => `<option value="${q.id}" ${r.q === q.id ? 'selected' : ''}>${esc(q.label || 'Question')}</option>`).join('')}</select><select data-ro="${i}">${[['is', 'is'], ['not', 'is not'], ['contains', 'contains']].map(([v, n]) => `<option value="${v}" ${r.op === v ? 'selected' : ''}>${n}</option>`).join('')}</select><input data-rv="${i}" value="${esc(r.value)}" placeholder="answer" list="fopts${i}"><datalist id="fopts${i}">${((f.questions.find(q => q.id === r.q) || {}).options || []).map(o => `<option value="${esc(o)}">`).join('')}</datalist> then ${actSel(r.action, 'ra' + i)}<button class="btn small" data-rd="${i}" aria-label="Remove rule">✕</button></div>`).join('')}<button class="btn small" id="fra">＋ Add rule</button>
+      <div class="fr" style="margin-top:14px"><b>Otherwise</b> ${actSel(f.fallback, 'fb')}</div></div>`, '/app/routing');
+    const sync = () => { f.title = $('#ft').value; f.intro = $('#fi').value; f.questions.forEach((q, i) => { q.label = $(`[data-ql="${i}"]`).value; q.type = $(`[data-qt="${i}"]`).value; q.required = $(`[data-qr="${i}"]`).checked; const o = $(`[data-qo="${i}"]`); if (o) q.options = o.value.split(',').map(x => x.trim()).filter(Boolean); });
+      f.rules.forEach((r, i) => { r.q = $(`[data-rq="${i}"]`).value; r.op = $(`[data-ro="${i}"]`).value; r.value = $(`[data-rv="${i}"]`).value; r.action = { type: $(`[data-ra${i}t]`).value, value: $(`[data-ra${i}v]`).value }; }); f.fallback = { type: $('[data-fbt]').value, value: $('[data-fbv]').value }; };
+    $$('select[data-qt],select[data-rq],select[data-fbt],' + f.rules.map((_, i) => `select[data-ra${i}t]`).concat(['x']).join(',')).forEach(x => x.onchange = () => { sync(); if (x.matches('[data-fbt]')) f.fallback.value = ''; f.rules.forEach((r, i) => { if (x.matches(`[data-ra${i}t]`)) r.action.value = r.action.type === 'event' && events[0] ? events[0].id : ''; }); if (x.matches('[data-fbt]') && f.fallback.type === 'event' && events[0]) f.fallback.value = events[0].id; draw(); });
+    $('#fqa').onclick = () => { sync(); f.questions.push({ id: 'q' + Date.now().toString(36), label: '', type: 'select', options: [], required: true }); draw(); };
+    $$('[data-qd]').forEach(b => b.onclick = () => { sync(); f.questions.splice(+b.dataset.qd, 1); draw(); });
+    $('#fra').onclick = () => { sync(); const q = f.questions.find(x => x.type === 'select') || f.questions[0]; if (!q) return toast('Add a question first.'); f.rules.push({ q: q.id, op: 'is', value: (q.options || [])[0] || '', action: { type: 'event', value: events[0] ? events[0].id : '' } }); draw(); };
+    $$('[data-rd]').forEach(b => b.onclick = () => { sync(); f.rules.splice(+b.dataset.rd, 1); draw(); });
+    $('#fdel') && ($('#fdel').onclick = async () => { if (!confirm('Delete this form?')) return; await api('forms/' + fid, { method: 'DELETE' }); go('/app/routing'); });
+    $('#fsv').onclick = async () => { sync(); try { await api(fid === 'new' ? 'forms' : 'forms/' + fid, { method: fid === 'new' ? 'POST' : 'PUT', body: f }); toast('Form saved'); go('/app/routing'); } catch (e) { e.needPlan ? planNudge(e.message) : toast(e.message, 4000); } }; };
+  draw();
+}
+async function publicForm(name, slug) {
+  let d; try { d = await (await fetch(`/api/f/${name}/${slug}`)).json(); } catch (_) {} if (!d || d.error) return notFound(d && d.error);
+  const F = d.form; $('#root').innerHTML = `<div class="pub"><div class="card pform" style="max-width:560px"><div class="row"><span class="av" style="background:${d.host.color}">${esc(d.host.display[0] || '?').toUpperCase()}</span><span class="dim">${esc(d.host.display)}</span></div><h1>${esc(F.title)}</h1>${F.intro ? `<p class="dim">${esc(F.intro)}</p>` : ''}
+    <form id="pf">${F.questions.map(q => `<label class="lab" for="pq_${q.id}">${esc(q.label)}${q.required ? ' *' : ''}</label>${q.type === 'select' ? `<div class="opts" role="radiogroup">${q.options.map((o, i) => `<label class="opt"><input type="radio" name="pq_${q.id}" value="${esc(o)}" ${q.required && !i ? 'required' : ''}> ${esc(o)}</label>`).join('')}</div>` : `<input id="pq_${q.id}" type="${q.type === 'email' ? 'email' : 'text'}" ${q.required ? 'required' : ''} autocomplete="${q.type === 'email' ? 'email' : q.type === 'name' ? 'name' : 'off'}">`}`).join('')}
+    <button class="btn go big" type="submit" id="pgo" style="margin-top:14px">Continue</button><p id="perr" style="color:var(--red)"></p></form><div id="pmsg"></div></div>${d.branding ? '<p class="dim small" style="text-align:center">Powered by <a href="/">Slotly</a></p>' : ''}</div>`;
+  $('#pf').onsubmit = async e => { e.preventDefault(); const answers = {}; F.questions.forEach(q => { answers[q.id] = q.type === 'select' ? (($(`[name="pq_${q.id}"]:checked`) || {}).value || '') : $('#pq_' + q.id).value; }); $('#pgo').disabled = true;
+    try { const r = await fetch(`/api/f/${name}/${slug}`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ answers }) }), j = await r.json(); if (!r.ok) throw new Error(j.error);
+      if (j.action.type === 'event') return go(j.action.value); if (j.action.type === 'url') { location.href = j.action.value; return; } $('#pf').hidden = true; $('#pmsg').innerHTML = `<div class="done"><div class="ok">✓</div><p>${esc(j.action.value)}</p></div>`; } catch (er) { $('#perr').textContent = er.message; $('#pgo').disabled = false; } };
+}
 async function route() {
   const p = location.pathname; closeModal(); scrollTo(0, 0); let m;
   if (p === '/') return landing(); if (p === '/login') return authPage(false); if (p === '/signup') return authPage(true);
@@ -297,7 +407,8 @@ async function route() {
   if ((m = p.match(/^\/booking\/([\w-]+)$/))) return manage(m[1]);
   if (p.startsWith('/app')) { if (!me) return go('/login');
     if (p === '/app') return meetings(); if (p === '/app/events') return eventTypes(); if ((m = p.match(/^\/app\/events\/([\w-]+)$/))) return eventEditor(m[1]);
-    if (p === '/app/availability') return availability(); if (p === '/app/integrations') return integrations(); if (p === '/app/settings') return settings(); if (p === '/app/billing') return billing(); return meetings(); }
+    if (p === '/app/availability') return availability(); if (p === '/app/analytics') return analytics(); if (p === '/app/workflows') return workflows(); if (p === '/app/team') return teamPage(); if (p === '/app/routing') return routingForms(); if ((m = p.match(/^\/app\/routing\/([\w-]+)$/))) return formEditor(m[1]); if (p === '/app/integrations') return integrations(); if (p === '/app/settings') return settings(); if (p === '/app/billing') return billing(); return meetings(); }
+  if ((m = p.match(/^\/f\/([a-z0-9_-]+)\/([a-z0-9-]+)\/?$/))) return publicForm(m[1], m[2]);
   if ((m = p.match(/^\/([a-z0-9_-]+)\/([a-z0-9-]+)\/?$/))) return booking(m[1], m[2]);
   if ((m = p.match(/^\/([a-z0-9_-]+)\/?$/))) return profile(m[1]);
   notFound();

@@ -13,11 +13,11 @@ const PUBLIC_URL = (process.env.PUBLIC_URL || '').replace(/\/$/, '');
 const RESEND = process.env.RESEND_API_KEY || '', MAIL_FROM = process.env.MAIL_FROM || 'Slotly <onboarding@resend.dev>';
 const STRIPE = process.env.STRIPE_SECRET_KEY || '', CURRENCY = (process.env.CURRENCY || 'usd').toLowerCase();
 const PLANS = { free: { name: 'Free', price: 0, events: 1 }, standard: { name: 'Standard', price: +(process.env.STANDARD_PRICE || 10), events: 1000 }, teams: { name: 'Teams', price: +(process.env.TEAMS_PRICE || 16), events: 1000 } };
-const RESERVED = new Set(['app', 'api', 'login', 'signup', 'plans', 'pricing', 'booking', 'cal', 'embed', 'about', 'help', 'admin', 'static', 'u', 'p', 'settings', 'assets', 'favicon.ico', 'icon.svg', 'manifest.webmanifest', 'style.css', 'app.js', 'book.js', 'embed.js']);
+const RESERVED = new Set(['app', 'f', 'api', 'login', 'signup', 'plans', 'pricing', 'booking', 'cal', 'embed', 'about', 'help', 'admin', 'static', 'u', 'p', 'settings', 'assets', 'favicon.ico', 'icon.svg', 'manifest.webmanifest', 'style.css', 'app.js', 'book.js', 'embed.js']);
 
 // ---------- storage ----------
 const DB_FILE = path.join(DATA_DIR, 'db.json');
-let db = { users: {}, sessions: {}, events: {}, schedules: {}, bookings: {} };
+let db = { users: {}, sessions: {}, events: {}, schedules: {}, bookings: {}, teams: {}, workflows: {}, forms: {} };
 try { db = { ...db, ...JSON.parse(fs.readFileSync(DB_FILE, 'utf8')) }; } catch (_) {}
 let saveT; const save = () => { clearTimeout(saveT); saveT = setTimeout(() => { fs.writeFileSync(DB_FILE + '.tmp', JSON.stringify(db)); fs.renameSync(DB_FILE + '.tmp', DB_FILE); }, 150); };
 const hash = (pw, salt = crypto.randomBytes(16).toString('hex')) => salt + ':' + crypto.scryptSync(pw, salt, 32).toString('hex');
@@ -82,11 +82,27 @@ async function hostBusy(u, from, to) {
 const DAYS = ['sun', 'mon', 'tue', 'wed', 'thu', 'fri', 'sat'];
 const defaultRules = () => ({ sun: [], mon: [[540, 1020]], tue: [[540, 1020]], wed: [[540, 1020]], thu: [[540, 1020]], fri: [[540, 1020]], sat: [] });
 function intervalsFor(sch, Y, M, D) { const key = `${Y}-${String(M).padStart(2, '0')}-${String(D).padStart(2, '0')}`; if (sch.overrides && sch.overrides[key]) return sch.overrides[key]; return sch.rules[DAYS[new Date(Date.UTC(Y, M - 1, D)).getUTCDay()]] || []; }
-async function slots(ev, from, to, exclude) {
-  const u = db.users[ev.owner], sch = db.schedules[ev.schedule] || Object.values(db.schedules).find(s => s.owner === ev.owner); if (!u || !sch) return [];
+// team events: who can host, and the free times of the whole team
+const teamOf = owner => db.teams[owner] || null;
+const teamHosts = ev => { if (!ev.kind || ev.kind === 'solo') return [ev.owner]; const t = teamOf(ev.owner), ok = new Set([ev.owner, ...Object.entries((t && t.members) || {}).filter(([, st]) => st === 'active').map(([n]) => n)]);
+  const hs = (ev.hosts && ev.hosts.length ? ev.hosts : [...ok]).filter(n => ok.has(n) && db.users[n]); return hs.length ? hs : [ev.owner]; };
+async function slotsAll(ev, from, to, exclude) {
+  const hs = teamHosts(ev); if (hs.length === 1 && (!ev.kind || ev.kind === 'solo')) return slots(ev, from, to, exclude);
+  const per = await Promise.all(hs.map(hn => slots(ev, from, to, exclude, hn)));
+  if (ev.kind === 'collective') { const [first, ...rest] = per; const sets = rest.map(x => new Set(x)); return first.filter(t => sets.every(st => st.has(t))); }
+  return [...new Set(per.flat())].sort((a, b) => a - b);
+}
+async function pickHost(ev, start, exclude) { // round robin: among the hosts free at that time, the one with the fewest meetings of this event lately
+  const hs = teamHosts(ev), free = []; for (const hn of hs) if ((await slots(ev, start - 1, start + 1, exclude, hn)).includes(start)) free.push(hn); if (!free.length) return null;
+  const since = Date.now() - 30 * DAY, load = hn => Object.values(db.bookings).filter(b => b.event === ev.id && b.owner === hn && b.status === 'confirmed' && b.created > since).length;
+  const last = hn => Math.max(0, ...Object.values(db.bookings).filter(b => b.event === ev.id && b.owner === hn).map(b => b.created));
+  return free.sort((a, b) => load(a) - load(b) || last(a) - last(b))[0];
+}
+async function slots(ev, from, to, exclude, hostName) {
+  const host = hostName || ev.owner, u = db.users[host], sch = (host === ev.owner && db.schedules[ev.schedule]) || Object.values(db.schedules).find(s => s.owner === host); if (!u || !sch) return [];
   const tz = sch.tz || u.tz || 'UTC', dur = ev.duration * MIN, inc = (ev.increment || ev.duration || 30) * MIN, now = Date.now();
   const lo = Math.max(from, now + (ev.notice || 0) * MIN), hi = Math.min(to, now + (ev.window || 60) * DAY); if (hi <= lo) return [];
-  const mine = Object.values(db.bookings).filter(b => b.owner === ev.owner && b.id !== exclude && (b.status === 'confirmed' || (b.status === 'pending' && b.holdUntil > now)) && b.end > lo - DAY && b.start < hi + DAY);
+  const mine = Object.values(db.bookings).filter(b => (b.owner === host || (b.cohosts || []).includes(host)) && b.id !== exclude && (b.status === 'confirmed' || (b.status === 'pending' && b.holdUntil > now)) && b.end > lo - DAY && b.start < hi + DAY);
   const busy = mine.filter(b => b.event !== ev.id || (ev.seats || 1) <= 1).map(b => { const e = db.events[b.event] || {}; return [b.start - (e.bufBefore || 0) * MIN, b.end + (e.bufAfter || 0) * MIN]; }).concat(await hostBusy(u, lo - DAY, hi + DAY));
   const perDay = {}; mine.filter(b => b.event === ev.id).forEach(b => { const k = ymd(b.start, tz); perDay[k] = (perDay[k] || 0) + 1; });
   const out = [], start = parts(lo - DAY, tz);
@@ -130,6 +146,19 @@ function notifyCancelled(b, by, req) {
   mail(b.invitee.email, `Cancelled: ${ev.title} with ${u.display || u.name}`, card('This meeting was cancelled', rows(b.invitee.tz || u.tz), [`Book another time`, base(req) + '/' + u.name + '/' + ev.slug]), inv);
   if (u.email && u.notify !== false) mail(u.email, `Cancelled: ${b.invitee.name} — ${ev.title}`, card('A meeting was cancelled', rows(u.tz)), inv);
 }
+function fill(tpl, b) { const ev = db.events[b.event] || {}, u = db.users[b.owner] || {}, tz = b.invitee.tz || u.tz || 'UTC';
+  const v = { invitee_name: b.invitee.name, invitee_first: b.invitee.name.split(' ')[0], invitee_email: b.invitee.email, event: ev.title || 'Meeting', host: u.display || u.name, time: fmtWhen(b.start, tz), host_time: fmtWhen(b.start, u.tz || 'UTC'), location: locText(ev, b) || '', manage_link: b.manage || '', book_again: (PUBLIC_URL || '') + '/' + (ev.owner || u.name) + '/' + (ev.slug || '') };
+  return String(tpl || '').replace(/\{\{\s*(\w+)\s*\}\}/g, (x, k) => (k in v ? v[k] : x)); }
+function runWorkflow(w, b) { const u = db.users[b.owner] || {}, to = w.to === 'host' ? u.email : b.invitee.email; if (!to) return; b.wf = b.wf || {}; if (b.wf[w.id]) return; b.wf[w.id] = Date.now(); w.sent = (w.sent || 0) + 1;
+  mail(to, fill(w.subject, b), `<div style="font-family:Inter,Arial,sans-serif;max-width:560px;margin:0 auto;padding:24px;color:#14161f;line-height:1.55">${h(fill(w.body, b)).replace(/\n/g, '<br>')}</div>`); }
+const flowsFor = (b, when) => Object.values(db.workflows).filter(w => w.active !== false && w.when === when && (w.owner === b.owner || w.owner === (db.events[b.event] || {}).owner) && (!w.events.length || w.events.includes(b.event)) && planOf(db.users[w.owner]) !== 'free');
+setInterval(() => { // workflows: e-mails X minutes before / after meetings
+  const now = Date.now(); let ch = false;
+  for (const b of Object.values(db.bookings)) { if (b.status !== 'confirmed') continue;
+    for (const w of flowsFor(b, 'before')) if (!(b.wf || {})[w.id] && b.start > now && b.start - now <= w.minutes * MIN) { runWorkflow(w, b); ch = true; }
+    for (const w of flowsFor(b, 'after')) if (!(b.wf || {})[w.id] && b.end + w.minutes * MIN <= now && now - b.end < 2 * DAY && !b.noShow) { runWorkflow(w, b); ch = true; } }
+  if (ch) save();
+}, 60000).unref();
 setInterval(() => { // reminders 24 h and 1 h before (Standard and Teams), and expired payment holds
   const now = Date.now(); let ch = false;
   for (const b of Object.values(db.bookings)) {
@@ -159,8 +188,8 @@ const rate = new Map(); const limited = (key, max, ms) => { const a = (rate.get(
 const meOut = u => ({ name: u.name, display: u.display || u.name, email: u.email || '', tz: u.tz || 'UTC', welcome: u.welcome || '', color: u.color || '#0b6e4f', avatar: u.avatar || '', ics: u.ics || '', icsError: u.icsError || null, notify: u.notify !== false,
   feed: u.feed, plan: planOf(u), planUntil: planOf(u) === 'free' ? null : u.planUntil, canManage: !!(STRIPE && u.customer), email_on: !!RESEND });
 const evOut = e => ({ id: e.id, slug: e.slug, title: e.title, duration: e.duration, description: e.description || '', color: e.color, location: e.location || { type: 'meet' }, schedule: e.schedule, bufBefore: e.bufBefore || 0, bufAfter: e.bufAfter || 0,
-  notice: e.notice ?? 240, maxPerDay: e.maxPerDay || 0, window: e.window || 60, increment: e.increment || 0, questions: e.questions || [], seats: e.seats || 1, active: e.active !== false, secret: !!e.secret, reminders: e.reminders !== false, created: e.created });
-const bOut = (b, host) => { const ev = db.events[b.event] || {}; return { id: b.id, event: b.event, eventTitle: ev.title, color: ev.color, start: b.start, end: b.end, status: b.status, invitee: host ? b.invitee : { name: b.invitee.name, tz: b.invitee.tz }, location: locText(ev, b), reason: b.reason || '', created: b.created, ...(host ? { manage: b.manage } : {}) }; };
+  notice: e.notice ?? 240, maxPerDay: e.maxPerDay || 0, window: e.window || 60, increment: e.increment || 0, questions: e.questions || [], seats: e.seats || 1, active: e.active !== false, secret: !!e.secret, reminders: e.reminders !== false, created: e.created, kind: e.kind || 'solo', hosts: e.hosts || [] });
+const bOut = (b, host) => { const ev = db.events[b.event] || {}, hu = db.users[b.owner] || {}; return { hostName: hu.display || hu.name || '', hostUser: b.owner, cohosts: b.cohosts || [], id: b.id, event: b.event, eventTitle: ev.title, color: ev.color, start: b.start, end: b.end, status: b.status, invitee: host ? b.invitee : { name: b.invitee.name, tz: b.invitee.tz }, location: locText(ev, b), reason: b.reason || '', created: b.created, ...(host ? { manage: b.manage } : {}) }; };
 const slugify = s => clean(s, 60).toLowerCase().normalize('NFKD').replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 40) || 'meeting';
 function sanitizeEvent(b, e, owner) {
   const durs = Math.round(+b.duration); if (!(durs >= 5 && durs <= 720)) throw new Error('Duration: 5–720 minutes.');
@@ -171,7 +200,8 @@ function sanitizeEvent(b, e, owner) {
   const n = (v, lo, hi, d) => { v = Math.round(+v); return isFinite(v) ? Math.max(lo, Math.min(hi, v)) : d; };
   const sch = db.schedules[b.schedule] && db.schedules[b.schedule].owner === owner ? b.schedule : (Object.values(db.schedules).find(s => s.owner === owner) || {}).id;
   return { title, slug, duration: durs, description: clean(b.description, 2000), color: /^#[0-9a-f]{6}$/i.test(b.color) ? b.color : '#0b6e4f', location: loc, schedule: sch, bufBefore: n(b.bufBefore, 0, 240, 0), bufAfter: n(b.bufAfter, 0, 240, 0),
-    notice: n(b.notice, 0, 43200, 240), maxPerDay: n(b.maxPerDay, 0, 100, 0), window: n(b.window, 1, 365, 60), increment: n(b.increment, 0, 240, 0), questions: qs, seats: n(b.seats, 1, 500, 1), active: b.active !== false, secret: !!b.secret, reminders: b.reminders !== false };
+    notice: n(b.notice, 0, 43200, 240), maxPerDay: n(b.maxPerDay, 0, 100, 0), window: n(b.window, 1, 365, 60), increment: n(b.increment, 0, 240, 0), questions: qs, seats: n(b.seats, 1, 500, 1), active: b.active !== false, secret: !!b.secret, reminders: b.reminders !== false,
+    kind: ['roundrobin', 'collective'].includes(b.kind) ? b.kind : 'solo', hosts: (Array.isArray(b.hosts) ? b.hosts : []).map(x => clean(x, 30).toLowerCase()).filter(x => db.users[x]).slice(0, 30) };
 }
 function sanitizeSchedule(b) {
   const rules = {}; for (const d of DAYS) rules[d] = (Array.isArray(b.rules && b.rules[d]) ? b.rules[d] : []).map(([a, c]) => [Math.round(+a), Math.round(+c)]).filter(([a, c]) => a >= 0 && c <= 1440 && c > a).sort((x, y) => x[0] - y[0]).slice(0, 8);
@@ -196,7 +226,7 @@ const server = http.createServer(async (req, res) => {
         const { schedule, ...e } = evOut(ev); return send(res, 200, { host: { name: u.name, display: u.display || u.name, color: u.color || '#0b6e4f', avatar: u.avatar || '', tz: u.tz }, branding: planOf(u) === 'free', event: e }); }
       if ((m = M('GET', /^\/api\/p\/([a-z0-9_-]+)\/([a-z0-9-]+)\/slots$/))) { const u = db.users[m[1]], ev = u && Object.values(db.events).find(e => e.owner === u.name && e.slug === m[2]); if (!ev || ev.active === false) return send(res, 404, { error: 'Not available' });
         const from = +url.searchParams.get('from') || Date.now(), to = Math.min(+url.searchParams.get('to') || from + 35 * DAY, from + 45 * DAY); const ex = url.searchParams.get('reschedule');
-        return send(res, 200, { slots: await slots(ev, from, to, ex) }); }
+        return send(res, 200, { slots: await slotsAll(ev, from, to, ex) }); }
       if ((m = M('POST', /^\/api\/p\/([a-z0-9_-]+)\/([a-z0-9-]+)\/book$/))) {
         if (limited('book:' + ip, 20, 36e5)) return send(res, 429, { error: 'Too many bookings from here. Try again later.' });
         const u = db.users[m[1]], ev = u && Object.values(db.events).find(e => e.owner === u.name && e.slug === m[2]); if (!ev || ev.active === false) return send(res, 404, { error: 'This event is not available.' });
@@ -204,17 +234,31 @@ const server = http.createServer(async (req, res) => {
         if (!name) return send(res, 400, { error: 'Please enter your name.' }); if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return send(res, 400, { error: 'Please enter a valid email.' });
         const answers = {}; for (const q of ev.questions || []) { const v = clean((b.answers || {})[q.id], 1000); if (q.required && !v) return send(res, 400, { error: `Please answer: ${q.label}` }); if (v) answers[q.label] = v; }
         let old = null; if (b.reschedule) { old = db.bookings[b.reschedule]; if (!old || old.token !== b.token || old.status !== 'confirmed') return send(res, 400, { error: 'This booking can no longer be changed.' }); }
-        const free = await slots(ev, start - 1, start + 1, old && old.id); if (!free.includes(start)) return send(res, 409, { error: 'Sorry, that time was just taken. Please pick another.' });
-        const bk = { id: id(8), token: id(12), event: ev.id, owner: u.name, start, end: start + ev.duration * MIN, status: 'confirmed', created: Date.now(), invitee: { name, email, tz, notes: clean(b.notes, 1000), phone: clean(b.phone, 40), location: clean(b.location, 200), answers } };
+        const free = await slotsAll(ev, start - 1, start + 1, old && old.id); if (!free.includes(start)) return send(res, 409, { error: 'Sorry, that time was just taken. Please pick another.' });
+        const host = ev.kind === 'roundrobin' ? await pickHost(ev, start, old && old.id) : u.name; if (!host) return send(res, 409, { error: 'Sorry, that time was just taken. Please pick another.' });
+        const bk = { id: id(8), token: id(12), event: ev.id, owner: host, ...(ev.kind === 'collective' ? { cohosts: teamHosts(ev).filter(n => n !== u.name) } : {}), ...(b.form ? { form: clean(b.form, 20) } : {}), start, end: start + ev.duration * MIN, status: 'confirmed', created: Date.now(), invitee: { name, email, tz, notes: clean(b.notes, 1000), phone: clean(b.phone, 40), location: clean(b.location, 200), answers } };
         bk.manage = base(req) + '/booking/' + bk.id + '?t=' + bk.token; db.bookings[bk.id] = bk;
         if (old) { old.status = 'cancelled'; old.reason = 'Rescheduled'; old.rescheduledTo = bk.id; bk.rescheduledFrom = old.id; bk.seq = (old.seq || 0) + 1; }
-        save(); notifyBooked(bk, req, old ? 'rescheduled' : 'new');
+        save(); notifyBooked(bk, req, old ? 'rescheduled' : 'new'); if (!old) flowsFor(bk, 'booked').forEach(w => runWorkflow(w, bk));
         return send(res, 200, { booking: { ...bOut(bk), manage: bk.manage, token: bk.token }, emailed: !!RESEND });
       }
       if ((m = M('GET', /^\/api\/booking\/([\w-]+)$/))) { const bk = db.bookings[m[1]]; if (!bk || bk.token !== url.searchParams.get('t')) return send(res, 404, { error: 'Booking not found.' }); const ev = db.events[bk.event] || {}, u = db.users[bk.owner] || {};
         return send(res, 200, { booking: { ...bOut(bk), invitee: { name: bk.invitee.name, email: bk.invitee.email, tz: bk.invitee.tz } }, event: { title: ev.title, slug: ev.slug, duration: ev.duration, color: ev.color }, host: { name: u.name, display: u.display || u.name }, rescheduledTo: bk.rescheduledTo || null }); }
       if ((m = M('POST', /^\/api\/booking\/([\w-]+)\/cancel$/))) { const bk = db.bookings[m[1]]; if (!bk || bk.token !== b.token) return send(res, 404, { error: 'Booking not found.' }); if (bk.status !== 'confirmed') return send(res, 400, { error: 'This booking is already cancelled.' });
-        bk.status = 'cancelled'; bk.reason = clean(b.reason, 500); bk.cancelledBy = 'invitee'; bk.seq = (bk.seq || 0) + 1; save(); notifyCancelled(bk, 'invitee', req); return send(res, 200, { ok: true }); }
+        bk.status = 'cancelled'; bk.reason = clean(b.reason, 500); bk.cancelledBy = 'invitee'; bk.seq = (bk.seq || 0) + 1; save(); notifyCancelled(bk, 'invitee', req); flowsFor(bk, 'cancelled').forEach(w => runWorkflow(w, bk)); return send(res, 200, { ok: true }); }
+
+      // ----- routing forms (public) -----
+      if ((m = M('GET', /^\/api\/f\/([a-z0-9_-]+)\/([a-z0-9-]+)$/))) { const u = db.users[m[1]], f = u && Object.values(db.forms).find(x => x.owner === u.name && x.slug === m[2] && x.active !== false); if (!f) return send(res, 404, { error: 'This form does not exist.' });
+        return send(res, 200, { host: { name: u.name, display: u.display || u.name, color: u.color || '#0b6e4f', avatar: u.avatar || '' }, branding: planOf(u) === 'free', form: { title: f.title, intro: f.intro, questions: f.questions } }); }
+      if ((m = M('POST', /^\/api\/f\/([a-z0-9_-]+)\/([a-z0-9-]+)$/))) { if (limited('form:' + ip, 60, 36e5)) return send(res, 429, { error: 'Too many tries. Try again later.' });
+        const u = db.users[m[1]], f = u && Object.values(db.forms).find(x => x.owner === u.name && x.slug === m[2] && x.active !== false); if (!f) return send(res, 404, { error: 'This form does not exist.' });
+        const ans = {}; for (const q of f.questions) { const v = clean((b.answers || {})[q.id], 500); if (q.required && !v) return send(res, 400, { error: 'Please answer: ' + q.label }); ans[q.id] = v; }
+        const hit = f.rules.find(r => { const v = String(ans[r.q] || '').toLowerCase(), w = String(r.value || '').toLowerCase(); return r.op === 'contains' ? v.includes(w) : r.op === 'not' ? v !== w : v === w; }), act = hit ? hit.action : f.fallback;
+        f.stats = f.stats || { submits: 0, routes: {} }; f.stats.submits++; const key = act.type + ':' + act.value; f.stats.routes[key] = (f.stats.routes[key] || 0) + 1; save();
+        if (act.type === 'event') { const ev = db.events[act.value]; if (!ev || ev.active === false) return send(res, 200, { action: { type: 'message', value: f.fallbackMsg || 'Thanks! We will be in touch.' } });
+          const q = new URLSearchParams({ form: f.id }); const nq = f.questions.find(x => x.type === 'name'), eq = f.questions.find(x => x.type === 'email'); if (nq && ans[nq.id]) q.set('name', ans[nq.id]); if (eq && ans[eq.id]) q.set('email', ans[eq.id]);
+          return send(res, 200, { action: { type: 'event', value: '/' + ev.owner + '/' + ev.slug + '?' + q } }); }
+        return send(res, 200, { action: act }); }
 
       // ----- accounts -----
       if (M('POST', '/api/register') || M('POST', '/api/login')) {
@@ -247,6 +291,7 @@ const server = http.createServer(async (req, res) => {
         const e = m ? db.events[m[1]] : null; if (m && (!e || e.owner !== me.name)) return send(res, 404, { error: 'Event type not found' });
         const activeCount = Object.values(db.events).filter(x => x.owner === me.name && x.active !== false && x.id !== (e && e.id)).length;
         let v; try { v = sanitizeEvent(b, e, me.name); } catch (er) { return send(res, 400, { error: er.message }); }
+        if (v.kind !== 'solo' && planOf(me) !== 'teams') return send(res, 402, { error: 'Round robin and collective team events are part of the Teams plan.', needPlan: true });
         if (v.active && activeCount >= PLANS[planOf(me)].events) return send(res, 402, { error: 'The Free plan has 1 active event type. Turn another one off, or upgrade to Standard for unlimited.', needPlan: true });
         const out = e ? Object.assign(e, v) : (db.events[id(6)] = { id: null, owner: me.name, created: Date.now(), ...v }); if (!out.id) out.id = Object.keys(db.events).find(k => db.events[k] === out);
         save(); return send(res, 200, evOut(out));
@@ -261,10 +306,51 @@ const server = http.createServer(async (req, res) => {
       if ((m = M('DELETE', /^\/api\/schedules\/([\w-]+)$/))) { const s = db.schedules[m[1]]; if (!s || s.owner !== me.name) return send(res, 404, { error: 'Schedule not found' }); if (Object.values(db.events).some(e => e.schedule === s.id)) return send(res, 400, { error: 'An event type still uses this schedule.' }); delete db.schedules[m[1]]; save(); return send(res, 200, { ok: true }); }
 
       // ----- meetings -----
-      if (M('GET', '/api/bookings')) return send(res, 200, { bookings: Object.values(db.bookings).filter(x => x.owner === me.name && x.status !== 'expired').sort((a, c) => a.start - c.start).map(x => bOut(x, true)) });
-      if ((m = M('POST', /^\/api\/bookings\/([\w-]+)\/cancel$/))) { const bk = db.bookings[m[1]]; if (!bk || bk.owner !== me.name) return send(res, 404, { error: 'Meeting not found' }); if (bk.status !== 'confirmed') return send(res, 400, { error: 'Already cancelled.' });
-        bk.status = 'cancelled'; bk.reason = clean(b.reason, 500); bk.cancelledBy = 'host'; bk.seq = (bk.seq || 0) + 1; save(); notifyCancelled(bk, 'host', req); return send(res, 200, bOut(bk, true)); }
+      if (M('GET', '/api/bookings')) return send(res, 200, { bookings: Object.values(db.bookings).filter(x => (x.owner === me.name || (x.cohosts || []).includes(me.name) || (db.events[x.event] || {}).owner === me.name) && x.status !== 'expired').sort((a, c) => a.start - c.start).map(x => bOut(x, true)) });
+      if ((m = M('POST', /^\/api\/bookings\/([\w-]+)\/cancel$/))) { const bk = db.bookings[m[1]]; if (!bk || !(bk.owner === me.name || (db.events[bk.event] || {}).owner === me.name)) return send(res, 404, { error: 'Meeting not found' }); if (bk.status !== 'confirmed') return send(res, 400, { error: 'Already cancelled.' });
+        bk.status = 'cancelled'; bk.reason = clean(b.reason, 500); bk.cancelledBy = 'host'; bk.seq = (bk.seq || 0) + 1; save(); notifyCancelled(bk, 'host', req); flowsFor(bk, 'cancelled').forEach(w => runWorkflow(w, bk)); return send(res, 200, bOut(bk, true)); }
       if ((m = M('POST', /^\/api\/bookings\/([\w-]+)\/noshow$/))) { const bk = db.bookings[m[1]]; if (!bk || bk.owner !== me.name) return send(res, 404, { error: 'Meeting not found' }); bk.noShow = !bk.noShow; save(); return send(res, 200, { noShow: bk.noShow }); }
+
+      // ----- team (Teams plan): members host round robin and collective events -----
+      if (M('GET', '/api/team')) { const t = teamOf(me.name), invites = Object.values(db.teams).filter(x => (x.members || {})[me.name]).map(x => ({ owner: x.owner, name: x.name, status: x.members[me.name], ownerDisplay: (db.users[x.owner] || {}).display || x.owner }));
+        return send(res, 200, { team: t && { name: t.name, members: Object.entries(t.members || {}).map(([n, st]) => ({ name: n, display: (db.users[n] || {}).display || n, status: st })) }, memberOf: invites }); }
+      if (M('POST', '/api/team')) { if (planOf(me) !== 'teams') return send(res, 402, { error: 'Teams are part of the Teams plan.', needPlan: true }); const t = teamOf(me.name) || (db.teams[me.name] = { owner: me.name, members: {} }); t.name = clean(b.name, 60) || 'My team'; save(); return send(res, 200, { ok: true }); }
+      if (M('POST', '/api/team/invite')) { const t = teamOf(me.name); if (!t) return send(res, 400, { error: 'Create your team first.' }); const n = clean(b.name, 30).toLowerCase().replace(/^.*\//, '');
+        if (!db.users[n] || n === me.name) return send(res, 404, { error: 'No Slotly account with that link name. Ask them to sign up first.' }); if (Object.keys(t.members).length >= 30) return send(res, 400, { error: 'A team can have 30 members.' }); t.members[n] = t.members[n] === 'active' ? 'active' : 'invited'; save(); return send(res, 200, { ok: true }); }
+      if (M('POST', '/api/team/remove')) { const t = teamOf(me.name); if (t) { delete t.members[clean(b.name, 30)]; save(); } return send(res, 200, { ok: true }); }
+      if (M('POST', '/api/team/accept') || M('POST', '/api/team/leave')) { const t = db.teams[clean(b.owner, 30)]; if (!t || !t.members[me.name]) return send(res, 404, { error: 'Invitation not found.' }); if (M('POST', '/api/team/accept')) t.members[me.name] = 'active'; else delete t.members[me.name]; save(); return send(res, 200, { ok: true }); }
+
+      // ----- workflows (Standard): your own e-mails before / after meetings -----
+      if (M('GET', '/api/workflows')) return send(res, 200, { workflows: Object.values(db.workflows).filter(w => w.owner === me.name).sort((a, c) => a.created - c.created) });
+      if (M('POST', '/api/workflows') || (m = M('PUT', /^\/api\/workflows\/([\w-]+)$/))) { if (planOf(me) === 'free') return send(res, 402, { error: 'Workflows are part of Standard.', needPlan: true }); const w0 = m ? db.workflows[m[1]] : null; if (m && (!w0 || w0.owner !== me.name)) return send(res, 404, { error: 'Workflow not found' });
+        const v = { name: clean(b.name, 80) || 'Workflow', when: ['before', 'after', 'booked', 'cancelled'].includes(b.when) ? b.when : 'before', minutes: Math.max(0, Math.min(43200, Math.round(+b.minutes || 0))), to: b.to === 'host' ? 'host' : 'invitee',
+          subject: clean(b.subject, 150) || 'About your meeting', body: clean(b.body, 4000), events: (Array.isArray(b.events) ? b.events : []).filter(e => db.events[e] && db.events[e].owner === me.name), active: b.active !== false };
+        if (!v.body) return send(res, 400, { error: 'Write the message.' }); const out = w0 ? Object.assign(w0, v) : (() => { const wid = id(6); return db.workflows[wid] = { id: wid, owner: me.name, created: Date.now(), sent: 0, ...v }; })(); save(); return send(res, 200, out); }
+      if ((m = M('DELETE', /^\/api\/workflows\/([\w-]+)$/))) { const w = db.workflows[m[1]]; if (!w || w.owner !== me.name) return send(res, 404, { error: 'Workflow not found' }); delete db.workflows[m[1]]; save(); return send(res, 200, { ok: true }); }
+
+      // ----- routing forms (Standard): ask first, then send people to the right event -----
+      if (M('GET', '/api/forms')) return send(res, 200, { forms: Object.values(db.forms).filter(f => f.owner === me.name).sort((a, c) => a.created - c.created) });
+      if (M('POST', '/api/forms') || (m = M('PUT', /^\/api\/forms\/([\w-]+)$/))) { if (planOf(me) === 'free') return send(res, 402, { error: 'Routing forms are part of Standard.', needPlan: true }); const f0 = m ? db.forms[m[1]] : null; if (m && (!f0 || f0.owner !== me.name)) return send(res, 404, { error: 'Form not found' });
+        const title = clean(b.title, 100); if (!title) return send(res, 400, { error: 'Give the form a title.' });
+        const questions = (Array.isArray(b.questions) ? b.questions : []).slice(0, 12).map(q => ({ id: clean(q.id, 10) || id(4), label: clean(q.label, 150), type: ['select', 'text', 'name', 'email'].includes(q.type) ? q.type : 'text', options: (Array.isArray(q.options) ? q.options : []).map(o => clean(o, 80)).filter(Boolean).slice(0, 20), required: !!q.required })).filter(q => q.label);
+        const act = a => { a = a || {}; const type = ['event', 'url', 'message'].includes(a.type) ? a.type : 'message'; let value = clean(a.value, 500); if (type === 'event' && !(db.events[value] && db.events[value].owner === me.name)) value = ''; if (type === 'url' && !/^https?:\/\//.test(value)) value = ''; return { type, value: value || (type === 'message' ? 'Thanks! We will be in touch.' : '') }; };
+        const rules = (Array.isArray(b.rules) ? b.rules : []).slice(0, 30).map(r => ({ q: clean(r.q, 10), op: ['is', 'not', 'contains'].includes(r.op) ? r.op : 'is', value: clean(r.value, 80), action: act(r.action) })).filter(r => questions.some(q => q.id === r.q) && r.action.value);
+        let slug = slugify(b.slug || title); const taken = x => Object.values(db.forms).some(f => f.owner === me.name && f.slug === x && f.id !== (f0 && f0.id)); if (taken(slug)) { let i = 2; while (taken(slug + '-' + i)) i++; slug += '-' + i; }
+        const v = { title, slug, intro: clean(b.intro, 500), questions, rules, fallback: act(b.fallback), active: b.active !== false };
+        const out = f0 ? Object.assign(f0, v) : (() => { const fid = id(6); return db.forms[fid] = { id: fid, owner: me.name, created: Date.now(), stats: { submits: 0, routes: {} }, ...v }; })(); save(); return send(res, 200, out); }
+      if ((m = M('DELETE', /^\/api\/forms\/([\w-]+)$/))) { const f = db.forms[m[1]]; if (!f || f.owner !== me.name) return send(res, 404, { error: 'Form not found' }); delete db.forms[m[1]]; save(); return send(res, 200, { ok: true }); }
+
+      // ----- analytics -----
+      if (M('GET', '/api/analytics')) { const days = Math.max(7, Math.min(365, +url.searchParams.get('days') || 90)), since = Date.now() - days * DAY, tz = me.tz || 'UTC';
+        const mine = Object.values(db.bookings).filter(x => (x.owner === me.name || (db.events[x.event] || {}).owner === me.name) && x.status !== 'expired' && x.created >= since);
+        const by = (f) => mine.reduce((o, x) => { const k = f(x); o[k] = (o[k] || 0) + 1; return o; }, {});
+        const wk = t => { const d = new Date(t); d.setUTCHours(0, 0, 0, 0); d.setUTCDate(d.getUTCDate() - ((d.getUTCDay() + 6) % 7)); return d.toISOString().slice(0, 10); };
+        const conf = mine.filter(x => x.status === 'confirmed'), done = conf.filter(x => x.end < Date.now());
+        return send(res, 200, { days, total: mine.length, upcoming: conf.filter(x => x.start > Date.now()).length, completed: done.length, cancelled: mine.filter(x => x.status === 'cancelled' && x.reason !== 'Rescheduled').length, rescheduled: mine.filter(x => x.rescheduledFrom).length, noShow: mine.filter(x => x.noShow).length,
+          byEvent: Object.entries(by(x => x.event)).map(([e, n]) => ({ title: (db.events[e] || {}).title || 'Deleted event', color: (db.events[e] || {}).color || '#999', n })).sort((a, c) => c.n - a.n),
+          byWeekday: [1, 2, 3, 4, 5, 6, 0].map(d => ({ d, n: conf.filter(x => parts(x.start, tz).wd === d).length })), byHour: Array.from({ length: 24 }, (_, hh) => conf.filter(x => parts(x.start, tz).h === hh).length),
+          byWeek: Object.entries(by(x => wk(x.created))).sort().slice(-12).map(([w, n]) => ({ w, n })), byHost: Object.entries(by(x => x.owner)).map(([n0, n]) => ({ name: (db.users[n0] || {}).display || n0, n })),
+          forms: Object.values(db.forms).filter(f => f.owner === me.name).map(f => ({ title: f.title, submits: (f.stats || {}).submits || 0, booked: mine.filter(x => x.form === f.id).length })) }); }
 
       // ----- billing -----
       if (M('POST', '/api/billing/checkout')) { const plan = PLANS[b.plan] && b.plan !== 'free' ? b.plan : null; if (!plan) return send(res, 400, { error: 'Pick a plan.' }); if (!STRIPE) return send(res, 400, { error: 'Paid plans are not switched on yet.' });
@@ -307,4 +393,4 @@ if(mode==='popup'){var b=document.createElement('button');b.textContent=s.datase
   } catch (e) { console.error(e); if (!res.headersSent) send(res, 500, { error: 'Server error' }); }
 });
 if (require.main === module) server.listen(PORT, () => console.log(`Slotly on :${PORT} — email: ${RESEND ? 'Resend' : 'off (set RESEND_API_KEY)'}`));
-module.exports = { zoned, parts, parseIcs, slots, db };
+module.exports = { zoned, parts, parseIcs, slots, slotsAll, pickHost, fill, db };
