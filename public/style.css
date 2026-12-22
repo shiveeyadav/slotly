@@ -81,3 +81,12 @@ textarea{resize:vertical}label.lab{display:block;font-weight:700;font-size:13px;
 .poll{margin-bottom:12px}.pgrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(190px,1fr));gap:10px;margin-top:12px}.popt{border:1.5px solid var(--line,#e5e7eb);border-radius:12px;padding:12px;display:flex;flex-direction:column;gap:4px}.popt.best{border-color:#0b6e4f;background:#0b6e4f0d}.popt.won{border-color:#7c3aed;background:#7c3aed12}.popt span{letter-spacing:1px;color:#0b6e4f;font-weight:700}
 .tag.ok{background:#ede9fe;color:#5b21b6;padding:4px 10px;border-radius:99px;font-weight:700;font-size:13px}.ptimes{display:flex;flex-wrap:wrap;gap:6px;margin-top:10px}.chip{display:inline-flex;align-items:center;gap:6px;background:#f1f5f9;border-radius:99px;padding:5px 10px;font-size:14px}.chip button{border:0;background:none;cursor:pointer}
 .pollv{padding:28px}.pollv h1{margin:4px 0}.vopts{display:grid;gap:8px;margin:10px 0 6px}.vopt{display:flex;align-items:center;gap:12px;border:1.5px solid var(--line,#e5e7eb);border-radius:12px;padding:12px 14px;cursor:pointer}.vopt:has(input:checked){border-color:#0b6e4f;background:#0b6e4f0d}.vopt input{width:20px;height:20px}.vopt span{flex:1}.vopt em{font-style:normal;color:#64748b;font-size:13px}
+.nsb{display:inline-block;margin-left:6px;padding:1px 8px;border-radius:99px;background:#fde8e8;color:#b42318;font-size:12px;font-weight:600}
+.ctable{border:1px solid var(--line);border-radius:14px;overflow:hidden;background:#fff}
+.crow{display:grid;grid-template-columns:2fr 1fr 1fr 1.3fr;gap:12px;align-items:center;width:100%;padding:12px 16px;border:0;border-top:1px solid var(--line);background:#fff;text-align:left;font:inherit;color:inherit;cursor:pointer}
+.crow:hover{background:#f7f9fb}.crow:focus-visible{outline:2px solid var(--brand,#0b6e4f);outline-offset:-2px}
+.chead{border-top:0;background:#f7f9fb;cursor:default;font-size:13px;font-weight:600;color:#5b6170}.chead:hover{background:#f7f9fb}
+.clist{display:flex;flex-direction:column;gap:8px;max-height:280px;overflow:auto}.cm{display:flex;gap:10px;align-items:flex-start;padding:8px 10px;border:1px solid var(--line);border-radius:10px}.cm .dot{margin-top:6px;flex:none}.cm.cx{opacity:.6}
+.stprev{border:1px solid var(--line);border-radius:10px;padding:10px 14px;max-height:220px;overflow:auto;background:#fff}
+@media(max-width:640px){.crow{grid-template-columns:1fr 1fr}.crow span:nth-child(3){display:none}.chead span:nth-child(3){display:none}}
+.cm .dot{width:10px;height:10px;border-radius:50%;display:inline-block}
