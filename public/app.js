@@ -58,7 +58,7 @@ function authPage(isNew) {
 }
 
 // ---------- host app ----------
-const NAV = [['/app', '📅', 'Meetings'], ['/app/events', '🔗', 'Event types'], ['/app/availability', '🕘', 'Availability'], ['/app/routing', '🧭', 'Routing forms'], ['/app/workflows', '⚡', 'Workflows'], ['/app/team', '👥', 'Team'], ['/app/analytics', '📊', 'Analytics'], ['/app/integrations', '🧩', 'Calendar & embed'], ['/app/settings', '⚙️', 'Settings'], ['/app/billing', '💳', 'Plan & billing']];
+const NAV = [['/app', '📅', 'Meetings'], ['/app/events', '🔗', 'Event types'], ['/app/availability', '🕘', 'Availability'], ['/app/polls', '🗳️', 'Meeting polls'], ['/app/routing', '🧭', 'Routing forms'], ['/app/workflows', '⚡', 'Workflows'], ['/app/team', '👥', 'Team'], ['/app/analytics', '📊', 'Analytics'], ['/app/integrations', '🧩', 'Calendar & embed'], ['/app/settings', '⚙️', 'Settings'], ['/app/billing', '💳', 'Plan & billing']];
 const myLink = () => location.origin + '/' + me.name;
 function shell(inner, active) {
   $('#root').innerHTML = `<div class="shell"><nav class="side" id="side" aria-label="Main"><a class="brand" href="/app" data-nav><img src="/icon.svg" width="28" height="28" alt="">Slotly</a>
@@ -122,7 +122,8 @@ async function eventEditor(eid) {
       <p class="hint" id="ekindh"></p></div><div id="ehosts"></div></div></div>
     <div class="card"><h3>Questions for invitees</h3><p class="hint">Name and email are always asked. Add your own:</p><div class="qs" id="eqs"></div><button class="btn small" id="eqadd">＋ Add a question</button></div>
     <div class="card"><h3>More options</h3><div class="fgrid"><div><label class="lab" for="eseats">Seats per time slot</label><input id="eseats" type="number" min="1" max="500" value="${e.seats}"><p class="hint">More than 1 makes it a group event (class, webinar).</p></div>
-      <div><label class="lab">&nbsp;</label><label class="row"><input type="checkbox" id="esec" ${e.secret ? 'checked' : ''}> Secret: only people with the link can book (hidden on your page)</label><label class="row"><input type="checkbox" id="erem" ${e.reminders ? 'checked' : ''}> E-mail reminders 24 h and 1 h before</label></div></div></div>`, '/app/events');
+      <div><label class="lab">&nbsp;</label><label class="row"><input type="checkbox" id="esec" ${e.secret ? 'checked' : ''}> Secret: only people with the link can book (hidden on your page)</label><label class="row"><input type="checkbox" id="erem" ${e.reminders ? 'checked' : ''}> E-mail reminders 24 h and 1 h before</label></div></div>
+      <label class="lab" for="ered">After booking, send people to <span class="dim small">(optional)</span></label><input id="ered" type="url" placeholder="https://yoursite.com/thank-you" value="${esc(e.redirect || '')}"><p class="hint">Their name, email and meeting time are added to the link, so your page can greet them.</p></div>`, '/app/events');
   let color = e.color, qs = (e.questions || []).map(q => ({ ...q }));
   const lochint = () => { const t = $('#eloc').value, v = $('#elocv'); v.style.display = ['meet', 'zoom', 'phone', 'inperson', 'custom'].includes(t) ? '' : 'none';
     v.placeholder = { meet: 'Your Google Meet link (optional)', zoom: 'Your Zoom link (optional)', phone: 'Your number, or leave empty to call the invitee', inperson: 'Address', custom: 'Where?' }[t] || '';
@@ -140,7 +141,7 @@ async function eventEditor(eid) {
   $('#ekind').onchange = kindDraw; kindDraw();
   $('#esave').onclick = async () => {
     const body = { title: $('#et').value, slug: $('#eslug').value, duration: +$('#edurc').value, description: $('#edesc').value, color, location: { type: $('#eloc').value, value: $('#elocv').value }, schedule: $('#esch').value, window: +$('#ewin').value, notice: +$('#enot').value,
-      bufBefore: +$('#ebb').value, bufAfter: +$('#eba').value, maxPerDay: +$('#emax').value, increment: +$('#einc').value, questions: qs, seats: +$('#eseats').value, secret: $('#esec').checked, reminders: $('#erem').checked, active: e.active, kind: $('#ekind').value, hosts: hosts.length ? hosts : [] };
+      bufBefore: +$('#ebb').value, bufAfter: +$('#eba').value, maxPerDay: +$('#emax').value, increment: +$('#einc').value, questions: qs, seats: +$('#eseats').value, secret: $('#esec').checked, reminders: $('#erem').checked, redirect: $('#ered').value.trim(), active: e.active, kind: $('#ekind').value, hosts: hosts.length ? hosts : [] };
     try { await api(eid === 'new' ? 'events' : 'events/' + eid, { method: eid === 'new' ? 'POST' : 'PUT', body }); toast('Saved'); go('/app/events'); } catch (er) { er.needPlan ? planNudge(er.message) : toast(er.message, 4000); }
   };
 }
@@ -269,7 +270,7 @@ async function booking(name, slug) {
       $('#back').onclick = () => { step = 'pick'; draw(); };
       $('#bf').onsubmit = async e => { e.preventDefault(); $('#bgo').disabled = true; $('#berr').textContent = '';
         const answers = {}; (ev.questions || []).forEach(qq => answers[qq.id] = $('#q_' + qq.id).value);
-        try { const r = await api(`p/${name}/${slug}/book`, { body: { once: once || undefined, name: $('#bn').value, email: $('#be').value, start: selTime, tz, notes: $('#bnotes').value, phone: $('#bp') ? $('#bp').value : '', location: $('#bl') ? $('#bl').value : '', answers, form: new URLSearchParams(location.search).get('form') || '', ...(old ? { reschedule: resch, token: rtok } : {}) } });
+        try { window._who = { name: $('#bn').value, email: ($('#be') || {}).value || '' }; const r = await api(`p/${name}/${slug}/book`, { body: { once: once || undefined, name: $('#bn').value, email: $('#be').value, start: selTime, tz, notes: $('#bnotes').value, phone: $('#bp') ? $('#bp').value : '', location: $('#bl') ? $('#bl').value : '', answers, form: new URLSearchParams(location.search).get('form') || '', ...(old ? { reschedule: resch, token: rtok } : {}) } });
           step = 'done'; window._bk = r; draw(); } catch (er) { $('#berr').textContent = er.message; $('#bgo').disabled = false; if (er.status === 409) { loaded = {}; all = []; await load(view.y, view.m); setTimeout(() => { step = 'pick'; selTime = null; draw(); }, 1500); } } };
       $('#bn').focus();
     } else {
@@ -280,6 +281,9 @@ async function booking(name, slug) {
         <div class="box"><b>${esc(ev.title)}</b><div class="meta" style="margin-top:8px"><span>👤 ${esc(host.display)}</span><span>📅 ${fTime(r.start, tz, h24)} – ${fTime(end, tz, h24)}, ${fDay(r.start, tz)}</span><span>🌐 ${esc(tzLabel(tz, r.start))}</span><span>${locShow(ev.location)}${r.location && !['meet', 'zoom'].includes(ev.location.type) ? '' : ''}</span></div></div>
         <div class="row" style="justify-content:center"><a class="btn" href="${g}" target="_blank" rel="noopener">Google Calendar</a><a class="btn" href="${o}" target="_blank" rel="noopener">Outlook</a><a class="btn" href="/ics/${r.id}.ics?t=${encodeURIComponent(r.token)}">Apple / .ics</a></div>
         <p class="hint" style="margin-top:18px">Need to make a change? <a href="${esc(r.manage)}">Reschedule or cancel</a></p></div></div>${d.branding && !EMBED ? '<a class="powered" href="/signup" data-nav>Get your own free booking page with Slotly</a>' : ''}</div>`;
+      if (ev.redirect) { // the host's own thank-you page, with the details added so it can greet them
+        const u = new URL(ev.redirect), who = window._who || {}; u.searchParams.set('name', who.name || ''); u.searchParams.set('email', who.email || ''); u.searchParams.set('event', ev.title); u.searchParams.set('start', new Date(r.start).toISOString());
+        $('.done h1').insertAdjacentHTML('afterend', '<p class="hint" id="redir">Taking you on in a moment…</p>'); setTimeout(() => { if (!EMBED) location.href = u.toString(); else window.top.location.href = u.toString(); }, 2200); }
     }
   }
   await draw(); await load(view.y, view.m);
@@ -413,6 +417,44 @@ async function onceLinks(e) {
     $('#onew').onclick = async () => { try { const r = await api('events/' + e.id + '/once', { body: { note: $('#onote').value } }); copy(r.url); toast('Link copied: it works for one booking'); draw(); } catch (er) { toast(er.message); } }; };
   draw();
 }
+// ---------- Meeting polls ----------
+async function polls() {
+  let L = []; try { L = (await api('polls')).polls; } catch (e) { return toast(e.message); }
+  const tz = me.tz || Intl.DateTimeFormat().resolvedOptions().timeZone, h24 = me.h24, when = t => `${fDay(t, tz, { weekday: 'short', month: 'short', day: 'numeric' })}, ${fTime(t, tz, h24)}`;
+  shell(`<div class="row between"><h1>Meeting polls</h1><button class="btn go" id="pnew">＋ New poll</button></div><p class="dim">Find a time that works for a group: offer a few times, everyone votes, you book the winner.</p>
+    <div id="pl">${L.map(p => { const best = Math.max(...p.counts), n = p.votes.length, link = location.origin + '/poll/' + p.id;
+      return `<div class="card poll"><div class="row between"><div><b>${esc(p.title)}</b> <span class="dim small">· ${durTxt(p.duration)} · ${n} vote${n === 1 ? '' : 's'}</span></div>${p.status === 'booked' ? `<span class="tag ok">Booked: ${when(p.options[p.booked])}</span>` : `<div class="row"><button class="btn small" data-pc="${esc(link)}">Copy link</button><button class="btn small" data-pd="${p.id}">Delete</button></div>`}</div>
+        <div class="pgrid">${p.options.map((t, i) => `<div class="popt ${p.counts[i] === best && best ? 'best' : ''} ${p.booked === i ? 'won' : ''}"><b>${when(t)}</b><span>${'●'.repeat(p.counts[i])}${'○'.repeat(Math.max(0, n - p.counts[i]))} ${p.counts[i]}/${n}</span><small class="dim">${p.votes.filter(v => v.yes.includes(i)).map(v => esc(v.name)).join(', ') || '&nbsp;'}</small>${p.status === 'open' && n ? `<button class="btn small ${p.counts[i] === best ? 'go' : ''}" data-pb="${p.id}:${i}">Book this time</button>` : ''}</div>`).join('')}</div></div>`; }).join('') || '<div class="empty">No polls yet. Make one and share the link with your group.</div>'}</div>`, '/app/polls');
+  $$('[data-pc]').forEach(b => b.onclick = () => copy(b.dataset.pc));
+  $$('[data-pd]').forEach(b => b.onclick = async () => { if (!confirm('Delete this poll?')) return; await api('polls/' + b.dataset.pd, { method: 'DELETE' }); polls(); });
+  $$('[data-pb]').forEach(b => b.onclick = async () => { const [pid, i] = b.dataset.pb.split(':'); if (!confirm('Book this time and tell everyone who voted?')) return; try { await api(`polls/${pid}/book`, { body: { option: +i } }); toast('Booked! It is in your meetings.'); polls(); } catch (e) { toast(e.message); } });
+  $('#pnew').onclick = () => { const opts = [];
+    const drawM = () => { modal(`<h3>🗳️ New meeting poll</h3><label class="lab" for="pt">What is the meeting?</label><input id="pt" placeholder="Team planning" value="${esc($('#pt') ? $('#pt').value : '')}">
+      <label class="lab" for="pdur">How long?</label><select id="pdur">${[15, 30, 45, 60, 90, 120].map(d => `<option value="${d}" ${d === 30 ? 'selected' : ''}>${durTxt(d)}</option>`).join('')}</select>
+      <label class="lab">Times to offer <span class="dim small">(your time zone: ${esc(tz)})</span></label><div class="row"><input type="date" id="pdt"><input type="time" id="ptm" value="10:00" step="900"><button class="btn small" id="padd">Add</button></div>
+      <div class="ptimes">${opts.map((t, i) => `<span class="chip">${when(t)} <button data-px="${i}" aria-label="Remove">✕</button></span>`).join('') || '<p class="hint">Add at least two times.</p>'}</div>
+      <div class="row" style="justify-content:flex-end;margin-top:14px"><button class="btn" id="pcan">Cancel</button><button class="btn go" id="psave" ${opts.length >= 2 ? '' : 'disabled'}>Create poll</button></div>`);
+      $('#pcan').onclick = closeModal;
+      $('#padd').onclick = () => { const d = $('#pdt').value, t = $('#ptm').value; if (!d || !t) return toast('Pick a day and a time'); const [y, mo, da] = d.split('-').map(Number), [hh, mm] = t.split(':').map(Number);
+        const ms = zonedMs(y, mo, da, hh * 60 + mm, tz); if (ms < Date.now()) return toast('Pick a time in the future'); if (!opts.includes(ms)) opts.push(ms); opts.sort((a, b) => a - b); const keep = $('#pt').value; drawM(); $('#pt').value = keep; };
+      $$('[data-px]').forEach(b => b.onclick = () => { const keep = $('#pt').value; opts.splice(+b.dataset.px, 1); drawM(); $('#pt').value = keep; });
+      $('#psave').onclick = async () => { try { const j = await api('polls', { body: { title: $('#pt').value, duration: +$('#pdur').value, options: opts } }); closeModal(); copy(location.origin + '/poll/' + j.poll.id); toast('Poll created, link copied'); polls(); } catch (e) { toast(e.message); } }; };
+    drawM(); };
+}
+// local wall time in a time zone -> UTC ms (same idea as the server)
+function zonedMs(y, m, d, mins, tz) { const g = Date.UTC(y, m - 1, d, 0, mins), off = t => { const p = Object.fromEntries(new Intl.DateTimeFormat('en-US', { timeZone: tz, hourCycle: 'h23', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' }).formatToParts(new Date(t)).map(x => [x.type, x.value])); return Date.UTC(+p.year, +p.month - 1, +p.day, +p.hour % 24, +p.minute) - Math.floor(t / 6e4) * 6e4; };
+  let t = g - off(g); const o2 = off(t); if (o2 !== g - t) t = g - o2; return t; }
+async function publicPoll(pid) {
+  let d; try { d = await (await fetch('/api/poll/' + pid)).json(); } catch (_) {} if (!d || d.error) return notFound(d && d.error);
+  const tz = Intl.DateTimeFormat().resolvedOptions().timeZone, mine = new Set(), P = d.poll;
+  const draw = (msg) => { $('#root').innerHTML = `<div class="pub"><div class="bk" style="grid-template-columns:1fr;max-width:640px;min-height:0"><div class="pollv"><p class="dim">${esc(d.host.display)} is finding a time for</p><h1>${esc(P.title)}</h1><p class="dim">${durTxt(P.duration)} · times shown in ${esc(tzLabel(tz))}</p>${P.note ? `<p>${esc(P.note)}</p>` : ''}
+    ${P.status === 'booked' ? `<div class="box"><b>✓ Booked for ${fDay(P.options[P.booked], tz)}, ${fTime(P.options[P.booked], tz)}</b></div>` : msg ? `<div class="box"><b>✓ Thanks, your vote is in.</b><p class="dim">${esc(d.host.display)} will pick the time that suits most people and let you know.</p></div>` : `
+    <p><b>Tick every time that works for you</b></p><div class="vopts">${P.options.map((t, i) => `<label class="vopt"><input type="checkbox" data-v="${i}" ${mine.has(i) ? 'checked' : ''}><span><b>${fDay(t, tz, { weekday: 'long', month: 'long', day: 'numeric' })}</b><br>${fTime(t, tz)} – ${fTime(t + P.duration * 6e4, tz)}</span><em>${P.counts[i]} yes</em></label>`).join('')}</div>
+    <label class="lab" for="vn">Your name</label><input id="vn" autocomplete="name"><label class="lab" for="ve">Email</label><input id="ve" type="email" autocomplete="email"><p class="err" id="verr" hidden></p><button class="btn go" id="vgo" style="margin-top:14px;width:100%">Send my vote</button>`}</div></div></div>`;
+    $$('[data-v]').forEach(c => c.onchange = () => { c.checked ? mine.add(+c.dataset.v) : mine.delete(+c.dataset.v); });
+    $('#vgo') && ($('#vgo').onclick = async () => { try { const r = await fetch(`/api/poll/${pid}/vote`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name: $('#vn').value, email: $('#ve').value, yes: [...mine] }) }), j = await r.json(); if (!r.ok) throw new Error(j.error); Object.assign(P, j.poll); draw(true); } catch (e) { $('#verr').textContent = e.message; $('#verr').hidden = false; } }); };
+  draw();
+}
 async function route() {
   const p = location.pathname; closeModal(); scrollTo(0, 0); let m;
   if (p === '/') return landing(); if (p === '/login') return authPage(false); if (p === '/signup') return authPage(true);
@@ -420,7 +462,8 @@ async function route() {
   if ((m = p.match(/^\/booking\/([\w-]+)$/))) return manage(m[1]);
   if (p.startsWith('/app')) { if (!me) return go('/login');
     if (p === '/app') return meetings(); if (p === '/app/events') return eventTypes(); if ((m = p.match(/^\/app\/events\/([\w-]+)$/))) return eventEditor(m[1]);
-    if (p === '/app/availability') return availability(); if (p === '/app/analytics') return analytics(); if (p === '/app/workflows') return workflows(); if (p === '/app/team') return teamPage(); if (p === '/app/routing') return routingForms(); if ((m = p.match(/^\/app\/routing\/([\w-]+)$/))) return formEditor(m[1]); if (p === '/app/integrations') return integrations(); if (p === '/app/settings') return settings(); if (p === '/app/billing') return billing(); return meetings(); }
+    if (p === '/app/availability') return availability(); if (p === '/app/analytics') return analytics(); if (p === '/app/workflows') return workflows(); if (p === '/app/team') return teamPage(); if (p === '/app/routing') return routingForms(); if (p === '/app/polls') return polls(); if ((m = p.match(/^\/app\/routing\/([\w-]+)$/))) return formEditor(m[1]); if (p === '/app/integrations') return integrations(); if (p === '/app/settings') return settings(); if (p === '/app/billing') return billing(); return meetings(); }
+  if ((m = p.match(/^\/poll\/([\w-]+)\/?$/))) return publicPoll(m[1]);
   if ((m = p.match(/^\/f\/([a-z0-9_-]+)\/([a-z0-9-]+)\/?$/))) return publicForm(m[1], m[2]);
   if ((m = p.match(/^\/([a-z0-9_-]+)\/([a-z0-9-]+)\/?$/))) return booking(m[1], m[2]);
   if ((m = p.match(/^\/([a-z0-9_-]+)\/?$/))) return profile(m[1]);

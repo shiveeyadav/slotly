@@ -13,11 +13,11 @@ const PUBLIC_URL = (process.env.PUBLIC_URL || '').replace(/\/$/, '');
 const RESEND = process.env.RESEND_API_KEY || '', MAIL_FROM = process.env.MAIL_FROM || 'Slotly <onboarding@resend.dev>';
 const STRIPE = process.env.STRIPE_SECRET_KEY || '', CURRENCY = (process.env.CURRENCY || 'usd').toLowerCase();
 const PLANS = { free: { name: 'Free', price: 0, events: 1 }, standard: { name: 'Standard', price: +(process.env.STANDARD_PRICE || 10), events: 1000 }, teams: { name: 'Teams', price: +(process.env.TEAMS_PRICE || 16), events: 1000 } };
-const RESERVED = new Set(['app', 'f', 'api', 'login', 'signup', 'plans', 'pricing', 'booking', 'cal', 'embed', 'about', 'help', 'admin', 'static', 'u', 'p', 'settings', 'assets', 'favicon.ico', 'icon.svg', 'manifest.webmanifest', 'style.css', 'app.js', 'book.js', 'embed.js']);
+const RESERVED = new Set(['app', 'f', 'poll', 'api', 'login', 'signup', 'plans', 'pricing', 'booking', 'cal', 'embed', 'about', 'help', 'admin', 'static', 'u', 'p', 'settings', 'assets', 'favicon.ico', 'icon.svg', 'manifest.webmanifest', 'style.css', 'app.js', 'book.js', 'embed.js']);
 
 // ---------- storage ----------
 const DB_FILE = path.join(DATA_DIR, 'db.json');
-let db = { users: {}, sessions: {}, events: {}, schedules: {}, bookings: {}, teams: {}, workflows: {}, forms: {} };
+let db = { users: {}, sessions: {}, events: {}, schedules: {}, bookings: {}, teams: {}, workflows: {}, forms: {}, polls: {} };
 try { db = { ...db, ...JSON.parse(fs.readFileSync(DB_FILE, 'utf8')) }; } catch (_) {}
 let saveT; const save = () => { clearTimeout(saveT); saveT = setTimeout(() => { fs.writeFileSync(DB_FILE + '.tmp', JSON.stringify(db)); fs.renameSync(DB_FILE + '.tmp', DB_FILE); }, 150); };
 const hash = (pw, salt = crypto.randomBytes(16).toString('hex')) => salt + ':' + crypto.scryptSync(pw, salt, 32).toString('hex');
@@ -188,8 +188,10 @@ const rate = new Map(); const limited = (key, max, ms) => { const a = (rate.get(
 const meOut = u => ({ name: u.name, display: u.display || u.name, email: u.email || '', tz: u.tz || 'UTC', welcome: u.welcome || '', color: u.color || '#0b6e4f', avatar: u.avatar || '', ics: u.ics || '', icsError: u.icsError || null, notify: u.notify !== false,
   feed: u.feed, plan: planOf(u), planUntil: planOf(u) === 'free' ? null : u.planUntil, canManage: !!(STRIPE && u.customer), email_on: !!RESEND });
 const evOut = e => ({ id: e.id, slug: e.slug, title: e.title, duration: e.duration, description: e.description || '', color: e.color, location: e.location || { type: 'meet' }, schedule: e.schedule, bufBefore: e.bufBefore || 0, bufAfter: e.bufAfter || 0,
-  notice: e.notice ?? 240, maxPerDay: e.maxPerDay || 0, window: e.window || 60, increment: e.increment || 0, questions: e.questions || [], seats: e.seats || 1, active: e.active !== false, secret: !!e.secret, reminders: e.reminders !== false, created: e.created, kind: e.kind || 'solo', hosts: e.hosts || [] });
-const bOut = (b, host) => { const ev = db.events[b.event] || {}, hu = db.users[b.owner] || {}; return { hostName: hu.display || hu.name || '', hostUser: b.owner, cohosts: b.cohosts || [], id: b.id, event: b.event, eventTitle: ev.title, color: ev.color, start: b.start, end: b.end, status: b.status, invitee: host ? b.invitee : { name: b.invitee.name, tz: b.invitee.tz }, location: locText(ev, b), reason: b.reason || '', created: b.created, ...(host ? { manage: b.manage } : {}) }; };
+  notice: e.notice ?? 240, maxPerDay: e.maxPerDay || 0, window: e.window || 60, increment: e.increment || 0, questions: e.questions || [], seats: e.seats || 1, active: e.active !== false, secret: !!e.secret, reminders: e.reminders !== false, created: e.created, kind: e.kind || 'solo', hosts: e.hosts || [], redirect: e.redirect || '' });
+const pollOut = (p, owner) => ({ id: p.id, title: p.title, duration: p.duration, note: p.note || '', options: p.options, status: p.status, booked: p.booked ?? null, created: p.created,
+  votes: Object.values(p.votes).map(v => ({ name: v.name, yes: v.yes, ...(owner ? { email: v.email } : {}) })), counts: p.options.map((_, i) => Object.values(p.votes).filter(v => v.yes.includes(i)).length) });
+const bOut = (b, host) => { const ev = db.events[b.event] || (b.poll && db.polls && db.polls[b.poll] ? { title: db.polls[b.poll].title, color: '#7c3aed' } : {}), hu = db.users[b.owner] || {}; return { hostName: hu.display || hu.name || '', hostUser: b.owner, cohosts: b.cohosts || [], id: b.id, event: b.event, eventTitle: ev.title, color: ev.color, start: b.start, end: b.end, status: b.status, invitee: host ? b.invitee : { name: b.invitee.name, tz: b.invitee.tz }, location: locText(ev, b), reason: b.reason || '', created: b.created, ...(host ? { manage: b.manage } : {}) }; };
 const slugify = s => clean(s, 60).toLowerCase().normalize('NFKD').replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 40) || 'meeting';
 function sanitizeEvent(b, e, owner) {
   const durs = Math.round(+b.duration); if (!(durs >= 5 && durs <= 720)) throw new Error('Duration: 5–720 minutes.');
@@ -201,6 +203,7 @@ function sanitizeEvent(b, e, owner) {
   const sch = db.schedules[b.schedule] && db.schedules[b.schedule].owner === owner ? b.schedule : (Object.values(db.schedules).find(s => s.owner === owner) || {}).id;
   return { title, slug, duration: durs, description: clean(b.description, 2000), color: /^#[0-9a-f]{6}$/i.test(b.color) ? b.color : '#0b6e4f', location: loc, schedule: sch, bufBefore: n(b.bufBefore, 0, 240, 0), bufAfter: n(b.bufAfter, 0, 240, 0),
     notice: n(b.notice, 0, 43200, 240), maxPerDay: n(b.maxPerDay, 0, 100, 0), window: n(b.window, 1, 365, 60), increment: n(b.increment, 0, 240, 0), questions: qs, seats: n(b.seats, 1, 500, 1), active: b.active !== false, secret: !!b.secret, reminders: b.reminders !== false,
+    redirect: /^https:\/\/[^\s]{3,}$/.test(String(b.redirect || '').trim()) ? clean(b.redirect, 500) : '', // after booking, send people to this page (like Calendly)
     kind: ['roundrobin', 'collective'].includes(b.kind) ? b.kind : 'solo', hosts: (Array.isArray(b.hosts) ? b.hosts : []).map(x => clean(x, 30).toLowerCase()).filter(x => db.users[x]).slice(0, 30) };
 }
 function sanitizeSchedule(b) {
@@ -250,6 +253,13 @@ const server = http.createServer(async (req, res) => {
         bk.status = 'cancelled'; bk.reason = clean(b.reason, 500); bk.cancelledBy = 'invitee'; bk.seq = (bk.seq || 0) + 1; save(); notifyCancelled(bk, 'invitee', req); flowsFor(bk, 'cancelled').forEach(w => runWorkflow(w, bk)); return send(res, 200, { ok: true }); }
 
       // ----- routing forms (public) -----
+      // ---------- Meeting polls (like Calendly): the host offers a few times, people vote, the host books the winner ----------
+      if ((m = M('GET', /^\/api\/poll\/([\w-]+)$/))) { const pl = (db.polls || {})[m[1]]; if (!pl) return send(res, 404, { error: 'This poll does not exist.' }); const u = db.users[pl.owner] || {};
+        return send(res, 200, { poll: pollOut(pl, false), host: { display: u.display || u.name, tz: u.tz || 'UTC' } }); }
+      if ((m = M('POST', /^\/api\/poll\/([\w-]+)\/vote$/))) { const pl = (db.polls || {})[m[1]]; if (!pl) return send(res, 404, { error: 'This poll does not exist.' }); if (pl.status !== 'open') return send(res, 410, { error: 'Voting has closed: a time has been picked.' });
+        const name = clean(b.name, 80), email = clean(b.email, 120).toLowerCase(); if (!name || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return send(res, 400, { error: 'Enter your name and a valid email.' });
+        const yes = [...new Set((Array.isArray(b.yes) ? b.yes : []).map(Number).filter(i => Number.isInteger(i) && i >= 0 && i < pl.options.length))]; if (!yes.length) return send(res, 400, { error: 'Pick at least one time that works for you.' });
+        pl.votes[email] = { name, email, yes, at: Date.now() }; save(); return send(res, 200, { poll: pollOut(pl, false) }); }
       if ((m = M('GET', /^\/api\/f\/([a-z0-9_-]+)\/([a-z0-9-]+)$/))) { const u = db.users[m[1]], f = u && Object.values(db.forms).find(x => x.owner === u.name && x.slug === m[2] && x.active !== false); if (!f) return send(res, 404, { error: 'This form does not exist.' });
         return send(res, 200, { host: { name: u.name, display: u.display || u.name, color: u.color || '#0b6e4f', avatar: u.avatar || '' }, branding: planOf(u) === 'free', form: { title: f.title, intro: f.intro, questions: f.questions } }); }
       if ((m = M('POST', /^\/api\/f\/([a-z0-9_-]+)\/([a-z0-9-]+)$/))) { if (limited('form:' + ip, 60, 36e5)) return send(res, 429, { error: 'Too many tries. Try again later.' });
@@ -349,6 +359,18 @@ const server = http.createServer(async (req, res) => {
       if ((m = M('DELETE', /^\/api\/forms\/([\w-]+)$/))) { const f = db.forms[m[1]]; if (!f || f.owner !== me.name) return send(res, 404, { error: 'Form not found' }); delete db.forms[m[1]]; save(); return send(res, 200, { ok: true }); }
 
       // ----- analytics -----
+      if (M('GET', '/api/polls')) return send(res, 200, { polls: Object.values(db.polls || {}).filter(p => p.owner === me.name).sort((a, c) => c.created - a.created).map(p => pollOut(p, true)) });
+      if (M('POST', '/api/polls')) { const title = clean(b.title, 100), dur = Math.round(+b.duration); if (!title) return send(res, 400, { error: 'Give the meeting a name.' }); if (!(dur >= 5 && dur <= 720)) return send(res, 400, { error: 'Duration: 5–720 minutes.' });
+        const options = [...new Set((Array.isArray(b.options) ? b.options : []).map(Number).filter(t => t > Date.now() && t < Date.now() + 400 * DAY))].sort((x, y) => x - y).slice(0, 20); if (options.length < 2) return send(res, 400, { error: 'Offer at least two future times.' });
+        db.polls = db.polls || {}; const pl = { id: id(8), owner: me.name, title, duration: dur, note: clean(b.note, 500), options, votes: {}, status: 'open', created: Date.now() }; db.polls[pl.id] = pl; save(); return send(res, 200, { poll: pollOut(pl, true) }); }
+      if ((m = M('DELETE', /^\/api\/polls\/([\w-]+)$/))) { const pl = (db.polls || {})[m[1]]; if (!pl || pl.owner !== me.name) return send(res, 404, { error: 'Not found' }); delete db.polls[pl.id]; save(); return send(res, 200, { ok: true }); }
+      if ((m = M('POST', /^\/api\/polls\/([\w-]+)\/book$/))) { const pl = (db.polls || {})[m[1]]; if (!pl || pl.owner !== me.name) return send(res, 404, { error: 'Not found' }); if (pl.status !== 'open') return send(res, 400, { error: 'This poll is already booked.' });
+        const k = Math.round(+b.option); if (!(k >= 0 && k < pl.options.length)) return send(res, 400, { error: 'Pick one of the times.' }); const vs = Object.values(pl.votes); if (!vs.length) return send(res, 400, { error: 'Nobody has voted yet.' });
+        const start = pl.options[k], ev = { id: 'poll-' + pl.id, title: pl.title, duration: pl.duration, location: { type: 'meet', value: '' } }; const bk = { id: id(8), token: id(12), event: ev.id, owner: me.name, poll: pl.id, start, end: start + pl.duration * MIN, status: 'confirmed', created: Date.now(),
+          invitee: { name: vs.map(v => v.name).join(', ').slice(0, 300), email: vs[0].email, tz: me.tz || 'UTC' }, attendees: vs.map(v => ({ name: v.name, email: v.email })), answers: {} };
+        bk.manage = base(req) + '/booking/' + bk.id + '?t=' + bk.token; db.bookings[bk.id] = bk; pl.status = 'booked'; pl.booked = k; pl.booking = bk.id; save();
+        for (const v of vs) mail(v.email, `Confirmed: ${pl.title}`, `<p>Hi ${h(v.name)},</p><p><b>${h(pl.title)}</b> with ${h(me.display || me.name)} is booked for <b>${h(fmtWhen(start, me.tz))}</b> (${pl.duration} minutes).</p>`);
+        return send(res, 200, { poll: pollOut(pl, true) }); }
       if (M('GET', '/api/analytics')) { const days = Math.max(7, Math.min(365, +url.searchParams.get('days') || 90)), since = Date.now() - days * DAY, tz = me.tz || 'UTC';
         const mine = Object.values(db.bookings).filter(x => (x.owner === me.name || (db.events[x.event] || {}).owner === me.name) && x.status !== 'expired' && x.created >= since);
         const by = (f) => mine.reduce((o, x) => { const k = f(x); o[k] = (o[k] || 0) + 1; return o; }, {});
