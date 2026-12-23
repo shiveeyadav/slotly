@@ -29,7 +29,7 @@ const call=async(p,b,t,m)=>{const r=await fetch(B+p,{method:m||(b===undefined?'G
   ok('booking shows Meet link',bk&&/meet.google.com\/abc-defg-hij/.test(bk.location),bk&&bk.location);
   if(bk){const cx=await call('bookings/'+bk.id+'/cancel',{reason:'x'},T);await sleep(400);ok('cancel removes from Google',deleted.length===1&&/gev1/.test(deleted[0]),cx.s+' '+deleted.join(','));}
   me=(await call('google/disconnect',{},T)).j;ok('disconnect',!me.google.connected);
-  const u2=(await call('register',{name:u+'b',password:'secret123'})).j.token;const t2=(await call('events',undefined,u2)).j.events[0];
+  const u2=(await call('register',{name:u+'b',password:'secret123',email:u+'b@x.io'})).j.token;const t2=(await call('events',undefined,u2)).j.events[0];
   const s3=(await call(`p/${u}b/${t2.slug}/slots`)).j.slots;busy=[[s3[2],s3[2]+30*60e3]];
   const c2=(await call('google/connect',{},u2)).j;await fetch('http://localhost:3975/google/callback?state='+new URL(c2.url).searchParams.get('state')+'&code=good',{redirect:'manual'});
   const s4=(await call(`p/${u}b/${t2.slug}/slots`)).j.slots;ok('busy Google time is hidden',s4.includes(s3[1])&&!s4.includes(s3[2]));

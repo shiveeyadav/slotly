@@ -7,7 +7,7 @@ def start(): return subprocess.Popen(['node','server.js'],env={**os.environ,'DAT
 def post(p,b,t=None):
     r=urllib.request.Request(U+p,data=json.dumps(b).encode(),headers={'Content-Type':'application/json',**({'Authorization':'Bearer '+t} if t else {})}); return json.load(urllib.request.urlopen(r))
 shutil.rmtree(D,ignore_errors=True); srv=start(); time.sleep(1)
-for n in ['owner1','member1']: post('/api/register',{'name':n,'password':'secret123','tz':'Europe/London','display':n.title()})
+for n in ['owner1','member1']: post('/api/register',{'name':n,'password':'secret123','email':n+'@x.io','tz':'Europe/London','display':n.title()})
 time.sleep(.6); srv.terminate(); time.sleep(.5); db=json.load(open(D+'/db.json')); db['users']['owner1'].update(plan='teams',planUntil=4102444800000); json.dump(db,open(D+'/db.json','w')); srv=start(); time.sleep(1)
 tok={n:post('/api/login',{'name':n,'password':'secret123'})['token'] for n in ['owner1','member1']}
 with sync_playwright() as p:

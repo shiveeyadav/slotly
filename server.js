@@ -17,7 +17,7 @@ const G_TOKEN = process.env.GOOGLE_TOKEN_URL || 'https://oauth2.googleapis.com/t
 const GOOGLE_ID = process.env.GOOGLE_CLIENT_ID || '', GOOGLE_SECRET = process.env.GOOGLE_CLIENT_SECRET || ''; // Google Calendar: real two-way sync + Meet links
 const STRIPE = process.env.STRIPE_SECRET_KEY || '', CURRENCY = (process.env.CURRENCY || 'usd').toLowerCase();
 const PLANS = { free: { name: 'Free', price: 0, events: +(process.env.FREE_EVENTS || 1000) }, standard: { name: 'Standard', price: +(process.env.STANDARD_PRICE || 10), events: 1000 }, teams: { name: 'Teams', price: +(process.env.TEAMS_PRICE || 16), events: 1000 } };
-const RESERVED = new Set(['app', 'f', 'poll', 'api', 'login', 'signup', 'plans', 'pricing', 'booking', 'cal', 'embed', 'about', 'help', 'admin', 'static', 'u', 'p', 'settings', 'assets', 'favicon.ico', 'icon.svg', 'manifest.webmanifest', 'style.css', 'app.js', 'book.js', 'embed.js']);
+const RESERVED = new Set(['app', 'forgot', 'reset', 'privacy', 'terms', 'google', 'f', 'poll', 'api', 'login', 'signup', 'plans', 'pricing', 'booking', 'cal', 'embed', 'about', 'help', 'admin', 'static', 'u', 'p', 'settings', 'assets', 'favicon.ico', 'icon.svg', 'manifest.webmanifest', 'style.css', 'app.js', 'book.js', 'embed.js']);
 
 // ---------- storage ----------
 const DB_FILE = path.join(DATA_DIR, 'db.json');
@@ -166,7 +166,7 @@ function ics(bs, method = 'REQUEST', name = 'Slotly') {
 }
 async function mail(to, subject, html, attach) {
   if (!RESEND || !to) return false;
-  try { const r = await fetch('https://api.resend.com/emails', { method: 'POST', headers: { Authorization: 'Bearer ' + RESEND, 'Content-Type': 'application/json' }, body: JSON.stringify({ from: MAIL_FROM, to: [to], subject, html, ...(attach ? { attachments: [{ filename: 'invite.ics', content: Buffer.from(attach).toString('base64') }] } : {}) }) }); return r.ok; } catch (_) { return false; }
+  try { const r = await fetch(process.env.RESEND_API || 'https://api.resend.com/emails', { method: 'POST', headers: { Authorization: 'Bearer ' + RESEND, 'Content-Type': 'application/json' }, body: JSON.stringify({ from: MAIL_FROM, to: [to], subject, html, ...(attach ? { attachments: [{ filename: 'invite.ics', content: Buffer.from(attach).toString('base64') }] } : {}) }) }); return r.ok; } catch (_) { return false; }
 }
 const h = s => String(s ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 function card(title, rows, btn) { return `<div style="font-family:Inter,Arial,sans-serif;max-width:520px;margin:0 auto;padding:24px;color:#14161f"><h2 style="margin:0 0 16px">${h(title)}</h2><table style="border-collapse:collapse;width:100%">${rows.map(([k, v]) => `<tr><td style="padding:6px 0;color:#6a6f80;width:110px;vertical-align:top">${h(k)}</td><td style="padding:6px 0">${h(v)}</td></tr>`).join('')}</table>${btn ? `<p style="margin-top:20px"><a href="${h(btn[1])}" style="background:#0b6e4f;color:#fff;padding:10px 18px;border-radius:999px;text-decoration:none">${h(btn[0])}</a></p>` : ''}<p style="color:#9aa0ad;font-size:12px;margin-top:28px">Sent by Slotly</p></div>`; }
@@ -330,6 +330,21 @@ const server = http.createServer(async (req, res) => {
         return send(res, 200, { action: act }); }
 
       // ----- accounts -----
+      // forgot password: e-mail a one-hour link (same answer whether or not the account exists)
+      if (M('POST', '/api/forgot')) {
+        if (limited('forgot:' + ip, 5, 36e5)) return send(res, 429, { error: 'Too many tries. Wait a while and try again.' });
+        const who = clean(b.who, 120).toLowerCase(), u = db.users[who] || Object.values(db.users).find(x => x.email && x.email === who);
+        if (!RESEND) return send(res, 400, { error: 'Password reset by e-mail is not switched on yet. Contact support.' });
+        if (u && u.email) { const t = id(24); db.resets = db.resets || {}; for (const [k, v] of Object.entries(db.resets)) if (Date.now() - v.at > 36e5 || v.user === u.name) delete db.resets[k]; db.resets[t] = { user: u.name, at: Date.now() }; save();
+          mail(u.email, 'Reset your Slotly password', card('Reset your password', [['Account', u.name], ['Link valid for', '1 hour']], ['Choose a new password', base(req) + '/reset?t=' + t]) + '<p style="font-family:Arial,sans-serif;color:#667;font-size:13px;text-align:center">If you did not ask for this, ignore this e-mail. Your password stays the same.</p>'); }
+        return send(res, 200, { ok: true });
+      }
+      if (M('POST', '/api/reset')) {
+        const r = (db.resets || {})[String(b.t || '')]; if (!r || Date.now() - r.at > 36e5 || !db.users[r.user]) return send(res, 400, { error: 'This link has expired. Ask for a new one.' });
+        const pw = String(b.password || ''); if (pw.length < 6) return send(res, 400, { error: 'Password: at least 6 characters.' });
+        const u = db.users[r.user]; u.pw = hash(pw); delete db.resets[String(b.t)]; for (const [k, v] of Object.entries(db.sessions)) if (v === u.name) delete db.sessions[k];
+        const tk = id(24); db.sessions[tk] = u.name; save(); return send(res, 200, { token: tk, me: meOut(u) });
+      }
       if (M('POST', '/api/register') || M('POST', '/api/login')) {
         if (limited('auth:' + ip, 20, 6e5)) return send(res, 429, { error: 'Too many tries. Wait a few minutes.' });
         const name = clean(b.name, 30).toLowerCase(), pw = String(b.password || '');
@@ -337,10 +352,11 @@ const server = http.createServer(async (req, res) => {
         if (pw.length < 6) return send(res, 400, { error: 'Password: at least 6 characters.' });
         if (M('POST', '/api/register')) {
           if (db.users[name] || RESERVED.has(name)) return send(res, 409, { error: 'That link name is taken.' });
+          if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(String(b.email || '').trim())) return send(res, 400, { error: 'Add your e-mail: bookings and password resets go there.' });
           const tz = tzOk(b.tz) ? b.tz : 'UTC'; db.users[name] = { name, pw: hash(pw), display: clean(b.display, 60) || name, email: clean(b.email, 120).toLowerCase(), tz, created: Date.now(), feed: id(16) };
           const sid = id(6); db.schedules[sid] = { id: sid, owner: name, name: 'Working hours', tz, rules: defaultRules(), overrides: {} };
           const eid = id(6); db.events[eid] = { id: eid, owner: name, created: Date.now(), ...sanitizeEvent({ title: '30 Minute Meeting', duration: 30, slug: '30min', location: { type: 'meet' }, schedule: sid, color: '#0b6e4f' }, null, name) };
-        } else if (!db.users[name] || !checkPw(pw, db.users[name].pw)) return send(res, 401, { error: 'Wrong name or password.' });
+        } else if (!db.users[name] || !checkPw(pw, db.users[name].pw)) return send(res, 401, { error: 'Wrong link name or password. Forgot it? Use "Forgot password" below.' });
         const t = id(24); db.sessions[t] = name; save(); return send(res, 200, { token: t, me: meOut(db.users[name]) });
       }
       if (!me) return send(res, 401, { error: 'Please log in.' });

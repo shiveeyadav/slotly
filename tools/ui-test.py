@@ -9,7 +9,7 @@ with sync_playwright() as p:
         pg.on('pageerror',lambda e:errs.append(str(e))); pg.route('https://fonts.googleapis.com/**',lambda r:r.fulfill(status=200,content_type='text/css',body=''))
         pg.goto(U+'/'); pg.wait_for_selector('.lhero'); pg.screenshot(path=f'/tmp/sl_{name}_home.png')
         host='host'+name+str(int(time.time())%10000)
-        pg.goto(U+'/signup'); pg.fill('#ad','Asha Rao'); pg.fill('#au',host); pg.fill('#ap','secret123'); pg.click('#af button[type=submit]'); pg.wait_for_selector('.evc')
+        pg.goto(U+'/signup'); pg.fill('#ad','Asha Rao'); pg.fill('#au',host); pg.fill('#ae',host+'@x.io'); pg.fill('#ap','secret123'); pg.click('#af button[type=submit]'); pg.wait_for_selector('.evc')
         ok(pg.locator('.evc').count()==1,name+' signup makes a 30 min event'); pg.screenshot(path=f'/tmp/sl_{name}_events.png')
         # availability: make every day 9-17 so there are slots today/tomorrow
         pg.goto(U+'/app/availability'); pg.wait_for_selector('[data-day]')

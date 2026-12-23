@@ -45,12 +45,22 @@ function landing() {
       ['On your website', 'Embed the booking page inline or as a pop-up button with one line of code.'], ['Calendar feed', 'Subscribe to your bookings in any calendar app.'], ['Group events', 'Webinars and classes with a set number of seats.']].map(([t, d]) => `<div class="feat"><h3>${t}</h3><p>${d}</p></div>`).join('')}
   </div></section><footer class="lfoot">© Slotly · <a href="/plans" data-nav>Pricing</a> · <a href="/privacy">Privacy</a> · <a href="/terms">Terms</a></footer>`;
 }
+function forgotPage() {
+  const t = new URLSearchParams(location.search).get('t'), reset = location.pathname === '/reset';
+  $('#root').innerHTML = `<header class="lhead"><a class="brand" href="/" data-nav><img src="/icon.svg" width="30" height="30" alt="">Slotly</a></header><div class="auth"><h1>${reset ? 'Choose a new password' : 'Forgot your password?'}</h1>
+    <form id="ff">${reset ? '<label class="lab" for="fp">New password</label><input id="fp" type="password" minlength="6" autocomplete="new-password" required>' : '<p class="dim">Type your link name or the e-mail on your account. We will e-mail you a link to choose a new password.</p><label class="lab" for="fw">Link name or e-mail</label><input id="fw" type="text" autocomplete="username" required>'}
+    <div class="row" style="margin-top:18px"><button class="btn go" type="submit">${reset ? 'Save new password' : 'Send me a link'}</button><a href="/login" data-nav>Back to log in</a></div><p id="fm"></p></form></div>`;
+  $('#ff').onsubmit = async e => { e.preventDefault(); const m = $('#fm'); m.style.color = ''; try {
+    if (reset) { const j = await api('reset', { body: { t, password: $('#fp').value } }); token = j.token; localStorage.setItem('sl_tok', token); me = j.me; go('/app'); }
+    else { await api('forgot', { body: { who: $('#fw').value.trim() } }); m.textContent = 'If that account has an e-mail, a link is on its way. Check your inbox (and spam) in a minute.'; }
+  } catch (er) { m.style.color = 'var(--red)'; m.textContent = er.message; } };
+}
 function authPage(isNew) {
   $('#root').innerHTML = `<header class="lhead"><a class="brand" href="/" data-nav><img src="/icon.svg" width="30" height="30" alt="">Slotly</a></header><div class="auth"><h1>${isNew ? 'Create your free account' : 'Log in'}</h1>
-    <form id="af">${isNew ? '<label class="lab" for="ad">Your name</label><input id="ad" type="text" maxlength="60" autocomplete="name" required><label class="lab" for="ae">Email <span class="dim">(for booking notifications)</span></label><input id="ae" type="email" autocomplete="email">' : ''}
+    <form id="af">${isNew ? '<label class="lab" for="ad">Your name</label><input id="ad" type="text" maxlength="60" autocomplete="name" required><label class="lab" for="ae">Email <span class="dim">(bookings and password resets)</span></label><input id="ae" type="email" autocomplete="email" required>' : ''}
     <label class="lab" for="au">${isNew ? 'Your link' : 'Link name'}</label>${isNew ? '<div class="row" style="gap:4px;flex-wrap:nowrap"><span class="dim" style="white-space:nowrap">' + esc(location.host) + '/</span><input id="au" type="text" maxlength="30" autocomplete="username" required pattern="[a-z0-9][a-z0-9_\\-]{2,29}"></div>' : '<input id="au" type="text" autocomplete="username" required>'}
     <label class="lab" for="ap">Password</label><input id="ap" type="password" minlength="6" autocomplete="${isNew ? 'new-password' : 'current-password'}" required>
-    <div class="row" style="margin-top:18px"><button class="btn go" type="submit">${isNew ? 'Create account' : 'Log in'}</button><a href="${isNew ? '/login' : '/signup'}" data-nav>${isNew ? 'I have an account' : 'Create an account'}</a></div><p id="aerr" style="color:var(--red)"></p></form></div>`;
+    <div class="row" style="margin-top:18px"><button class="btn go" type="submit">${isNew ? 'Create account' : 'Log in'}</button><a href="${isNew ? '/login' : '/signup'}" data-nav>${isNew ? 'I have an account' : 'Create an account'}</a>${isNew ? '' : '<a href="/forgot" data-nav class="dim">Forgot password?</a>'}</div><p id="aerr" style="color:var(--red)"></p></form></div>`;
   if (isNew) $('#ad').oninput = e => { if (!$('#au').dataset.touched) $('#au').value = e.target.value.toLowerCase().normalize('NFKD').replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 30); };
   if (isNew) $('#au').oninput = e => { e.target.dataset.touched = 1; e.target.value = e.target.value.toLowerCase().replace(/[^a-z0-9_-]/g, ''); };
   $('#af').onsubmit = async e => { e.preventDefault(); try { const j = await api(isNew ? 'register' : 'login', { body: { name: $('#au').value.trim().toLowerCase(), password: $('#ap').value, ...(isNew ? { display: $('#ad').value, email: $('#ae').value, tz: myTz() } : {}) } });
@@ -509,7 +519,7 @@ async function publicPoll(pid) {
 }
 async function route() {
   const p = location.pathname; closeModal(); scrollTo(0, 0); let m;
-  if (p === '/') return landing(); if (p === '/login') return authPage(false); if (p === '/signup') return authPage(true);
+  if (p === '/') return landing(); if (p === '/login') return authPage(false); if (p === '/forgot' || p === '/reset') return forgotPage(); if (p === '/signup') return authPage(true);
   if (p === '/plans') { $('#root').innerHTML = `<header class="lhead"><a class="brand" href="/" data-nav><img src="/icon.svg" width="30" height="30" alt="">Slotly</a></header><main class="lsec">${plansHtml(false)}</main>`; return bindPlans(); }
   if ((m = p.match(/^\/booking\/([\w-]+)$/))) return manage(m[1]);
   if (p.startsWith('/app')) { if (!me) return go('/login');
