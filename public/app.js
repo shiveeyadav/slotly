@@ -43,7 +43,7 @@ function landing() {
     ${[['Your calendar, respected', 'Connect your Google, Outlook or Apple calendar and Slotly never offers a time you are busy.'], ['Any time zone', 'Invitees see times in their own zone. Daylight saving is handled.'], ['Event types', 'Quick calls, demos, group sessions. Each with its own length, location and questions.'],
       ['Buffers and limits', 'Breaks before and after, minimum notice, a daily cap, and how far ahead people can book.'], ['Invites and reminders', 'Calendar invites for both of you, and e-mail reminders a day and an hour before.'], ['Reschedule or cancel', 'Every invitee gets a link to move or cancel. No e-mail ping-pong.'],
       ['On your website', 'Embed the booking page inline or as a pop-up button with one line of code.'], ['Calendar feed', 'Subscribe to your bookings in any calendar app.'], ['Group events', 'Webinars and classes with a set number of seats.']].map(([t, d]) => `<div class="feat"><h3>${t}</h3><p>${d}</p></div>`).join('')}
-  </div></section><footer class="lfoot">© Slotly · <a href="/plans" data-nav>Pricing</a></footer>`;
+  </div></section><footer class="lfoot">© Slotly · <a href="/plans" data-nav>Pricing</a> · <a href="/privacy">Privacy</a> · <a href="/terms">Terms</a></footer>`;
 }
 function authPage(isNew) {
   $('#root').innerHTML = `<header class="lhead"><a class="brand" href="/" data-nav><img src="/icon.svg" width="30" height="30" alt="">Slotly</a></header><div class="auth"><h1>${isNew ? 'Create your free account' : 'Log in'}</h1>
