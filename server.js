@@ -5,14 +5,18 @@
 //
 //   PUBLIC_URL          public address (links in e-mails), e.g. https://slotly.shipvolta.com
 //   RESEND_API_KEY, MAIL_FROM   e-mails (confirmations, cancellations, reminders) through Resend, e.g. MAIL_FROM="Slotly <bookings@yourdomain.com>"
+//   GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET   "Connect Google Calendar" (busy times, bookings written to the calendar, Meet links).
+//                       Google Cloud OAuth client (Web), redirect URI <PUBLIC_URL>/google/callback, Calendar API enabled
 //   STRIPE_SECRET_KEY   paid plans (Standard / Teams) with Stripe Checkout; CURRENCY (default usd), STANDARD_PRICE, TEAMS_PRICE
 const http = require('http'), crypto = require('crypto'), fs = require('fs'), path = require('path'), zlib = require('zlib');
 const PORT = process.env.PORT || 3000, DATA_DIR = process.env.DATA_DIR || path.join(__dirname, 'data'), PUB = path.join(__dirname, 'public');
 fs.mkdirSync(DATA_DIR, { recursive: true });
 const PUBLIC_URL = (process.env.PUBLIC_URL || '').replace(/\/$/, '');
 const RESEND = process.env.RESEND_API_KEY || '', MAIL_FROM = process.env.MAIL_FROM || 'Slotly <onboarding@resend.dev>';
+const G_TOKEN = process.env.GOOGLE_TOKEN_URL || 'https://oauth2.googleapis.com/token', G_API = process.env.GOOGLE_API || 'https://www.googleapis.com/calendar/v3/', G_AUTH = process.env.GOOGLE_AUTH_URL || 'https://accounts.google.com/o/oauth2/v2/auth';
+const GOOGLE_ID = process.env.GOOGLE_CLIENT_ID || '', GOOGLE_SECRET = process.env.GOOGLE_CLIENT_SECRET || ''; // Google Calendar: real two-way sync + Meet links
 const STRIPE = process.env.STRIPE_SECRET_KEY || '', CURRENCY = (process.env.CURRENCY || 'usd').toLowerCase();
-const PLANS = { free: { name: 'Free', price: 0, events: 1 }, standard: { name: 'Standard', price: +(process.env.STANDARD_PRICE || 10), events: 1000 }, teams: { name: 'Teams', price: +(process.env.TEAMS_PRICE || 16), events: 1000 } };
+const PLANS = { free: { name: 'Free', price: 0, events: +(process.env.FREE_EVENTS || 1000) }, standard: { name: 'Standard', price: +(process.env.STANDARD_PRICE || 10), events: 1000 }, teams: { name: 'Teams', price: +(process.env.TEAMS_PRICE || 16), events: 1000 } };
 const RESERVED = new Set(['app', 'f', 'poll', 'api', 'login', 'signup', 'plans', 'pricing', 'booking', 'cal', 'embed', 'about', 'help', 'admin', 'static', 'u', 'p', 'settings', 'assets', 'favicon.ico', 'icon.svg', 'manifest.webmanifest', 'style.css', 'app.js', 'book.js', 'embed.js']);
 
 // ---------- storage ----------
@@ -69,13 +73,45 @@ function parseIcs(text, hostTz, from, to) {
   }
   return busy;
 }
+// ---------- Google Calendar (like Calendly): busy times from the host's calendars, meetings written into it with a Meet link ----------
+const GSCOPE = 'openid email https://www.googleapis.com/auth/calendar.events https://www.googleapis.com/auth/calendar.freebusy';
+async function gToken(u) { const g = u.google; if (!g || !g.refresh) return null; if (g.access && g.exp > Date.now() + 60e3) return g.access;
+  const r = await fetch(G_TOKEN, { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: new URLSearchParams({ client_id: GOOGLE_ID, client_secret: GOOGLE_SECRET, refresh_token: g.refresh, grant_type: 'refresh_token' }), signal: AbortSignal.timeout(8000) });
+  const j = await r.json().catch(() => ({})); if (!r.ok) { if (j.error === 'invalid_grant') { g.error = 'Google access was removed. Connect your calendar again.'; g.refresh = ''; save(); } return null; }
+  g.access = j.access_token; g.exp = Date.now() + (j.expires_in || 3600) * 1000; g.error = ''; save(); return g.access; }
+async function gApi(u, method, p, body) { const t = await gToken(u); if (!t) return null;
+  const r = await fetch(G_API + p, { method, headers: { Authorization: 'Bearer ' + t, ...(body ? { 'Content-Type': 'application/json' } : {}) }, body: body ? JSON.stringify(body) : undefined, signal: AbortSignal.timeout(10000) });
+  if (r.status === 204) return {}; const j = await r.json().catch(() => ({})); if (!r.ok) throw new Error((j.error && j.error.message) || 'Google Calendar error ' + r.status); return j; }
+const gBusyCache = new Map(); // user -> { at, from, to, busy }
+async function googleBusy(u, from, to) {
+  if (!GOOGLE_ID || !u.google || !u.google.refresh) return []; const c = gBusyCache.get(u.name);
+  if (c && Date.now() - c.at < 3 * MIN && c.from <= from && c.to >= to) return c.busy;
+  try { const lo = Math.min(from, Date.now() - DAY), hi = Math.max(to, Date.now() + 70 * DAY), cals = (u.google.check && u.google.check.length ? u.google.check : ['primary']).map(id => ({ id }));
+    const j = await gApi(u, 'POST', 'freeBusy', { timeMin: new Date(lo).toISOString(), timeMax: new Date(hi).toISOString(), items: cals }); if (!j) return c ? c.busy : [];
+    const busy = Object.values(j.calendars || {}).flatMap(x => (x.busy || []).map(b => [Date.parse(b.start), Date.parse(b.end)]));
+    gBusyCache.set(u.name, { at: Date.now(), from: lo, to: hi, busy }); return busy;
+  } catch (e) { console.error('google busy', u.name, e.message); return c ? c.busy : []; } }
+async function gcalAdd(b) { // the meeting goes into the host's Google Calendar; a Meet link is made when the event uses Google Meet
+  const ev = db.events[b.event], u = db.users[b.owner]; if (!GOOGLE_ID || !ev || !u || !u.google || !u.google.refresh || b.gEvent) return;
+  const meet = (ev.location || {}).type === 'meet' && !(ev.location || {}).value;
+  try { const j = await gApi(u, 'POST', 'calendars/primary/events?conferenceDataVersion=1&sendUpdates=none', {
+      summary: `${ev.title} with ${b.invitee.name}`, description: [b.invitee.notes ? 'Notes: ' + b.invitee.notes : '', ...Object.entries(b.invitee.answers || {}).map(([q, a]) => q + ': ' + a), 'Booked with Slotly'].filter(Boolean).join('\n'),
+      start: { dateTime: new Date(b.start).toISOString() }, end: { dateTime: new Date(b.end).toISOString() },
+      attendees: [{ email: b.invitee.email, displayName: b.invitee.name }, ...(b.invitee.guests || []).map(email => ({ email }))],
+      location: meet ? undefined : (locText(ev, b) || undefined),
+      ...(meet ? { conferenceData: { createRequest: { requestId: b.id, conferenceSolutionKey: { type: 'hangoutsMeet' } } } } : {}) });
+    if (j) { b.gEvent = j.id; const link = j.hangoutLink || ((j.conferenceData || {}).entryPoints || []).find(x => x.entryPointType === 'video')?.uri; if (link) b.meet = link; gBusyCache.delete(u.name); save(); }
+  } catch (e) { console.error('google add', b.id, e.message); } }
+async function gcalRemove(b) { const u = db.users[b.owner]; if (!GOOGLE_ID || !b.gEvent || !u || !u.google) return;
+  try { await gApi(u, 'DELETE', 'calendars/primary/events/' + encodeURIComponent(b.gEvent) + '?sendUpdates=none'); gBusyCache.delete(u.name); } catch (e) { console.error('google remove', b.id, e.message); } }
 async function hostBusy(u, from, to) {
-  if (!u.ics) return []; const c = icsCache.get(u.ics);
+  const g = await googleBusy(u, from, to);
+  if (!u.ics) return g; const c = icsCache.get(u.ics);
   if (!c || Date.now() - c.at > 10 * MIN) {
     try { const r = await fetch(u.ics.replace(/^webcal:/, 'https:'), { signal: AbortSignal.timeout(8000) }); const t = await r.text(); if (!r.ok || !/BEGIN:VCALENDAR/.test(t)) throw new Error('not a calendar');
       icsCache.set(u.ics, { at: Date.now(), text: t.slice(0, 3e6) }); u.icsError = null; } catch (e) { u.icsError = 'Could not read your calendar link'; if (!c) return []; }
   }
-  const e = icsCache.get(u.ics); return e ? parseIcs(e.text, u.tz || 'UTC', from, to) : [];
+  const e = icsCache.get(u.ics); return e ? parseIcs(e.text, u.tz || 'UTC', from, to).concat(g) : g;
 }
 
 // ---------- availability ----------
@@ -121,7 +157,7 @@ async function slots(ev, from, to, exclude, hostName) {
 const base = req => PUBLIC_URL || (req ? `${(req.headers['x-forwarded-proto'] || 'http').split(',')[0]}://${req.headers['x-forwarded-host'] || req.headers.host}` : '');
 const icsEsc = s => String(s || '').replace(/[\\;,]/g, c => '\\' + c).replace(/\n/g, '\\n');
 const icsDate = t => new Date(t).toISOString().replace(/[-:]/g, '').replace(/\.\d{3}/, '');
-function locText(ev, b) { const l = ev.location || {}; return l.type === 'phone' ? (l.value ? 'Phone: ' + l.value : 'Phone call: ' + ((b && b.invitee.phone) || 'the host will call you')) : l.type === 'ask' ? (b && b.invitee.location) || '' : l.value || ({ zoom: 'Zoom (link to follow)', meet: 'Google Meet (link to follow)', inperson: 'In person' }[l.type] || ''); }
+function locText(ev, b) { const l = ev.location || {}; if (b && b.meet) return 'Google Meet: ' + b.meet; return l.type === 'phone' ? (l.value ? 'Phone: ' + l.value : 'Phone call: ' + ((b && b.invitee.phone) || 'the host will call you')) : l.type === 'ask' ? (b && b.invitee.location) || '' : l.value || ({ zoom: 'Zoom (link to follow)', meet: 'Google Meet (the host will send the link)', inperson: 'In person' }[l.type] || ''); }
 function ics(bs, method = 'REQUEST', name = 'Slotly') {
   return ['BEGIN:VCALENDAR', 'VERSION:2.0', 'PRODID:-//Slotly//EN', 'CALSCALE:GREGORIAN', 'METHOD:' + method, 'X-WR-CALNAME:' + icsEsc(name), ...bs.flatMap(b => { const ev = db.events[b.event] || {}, h = db.users[b.owner] || {};
     return ['BEGIN:VEVENT', 'UID:' + b.id + '@slotly', 'DTSTAMP:' + icsDate(b.created || Date.now()), 'DTSTART:' + icsDate(b.start), 'DTEND:' + icsDate(b.end), 'SUMMARY:' + icsEsc(`${ev.title || 'Meeting'}: ${h.display || h.name} & ${b.invitee.name}`),
@@ -134,14 +170,16 @@ async function mail(to, subject, html, attach) {
 }
 const h = s => String(s ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 function card(title, rows, btn) { return `<div style="font-family:Inter,Arial,sans-serif;max-width:520px;margin:0 auto;padding:24px;color:#14161f"><h2 style="margin:0 0 16px">${h(title)}</h2><table style="border-collapse:collapse;width:100%">${rows.map(([k, v]) => `<tr><td style="padding:6px 0;color:#6a6f80;width:110px;vertical-align:top">${h(k)}</td><td style="padding:6px 0">${h(v)}</td></tr>`).join('')}</table>${btn ? `<p style="margin-top:20px"><a href="${h(btn[1])}" style="background:#0b6e4f;color:#fff;padding:10px 18px;border-radius:999px;text-decoration:none">${h(btn[0])}</a></p>` : ''}<p style="color:#9aa0ad;font-size:12px;margin-top:28px">Sent by Slotly</p></div>`; }
-function notifyBooked(b, req, kind = 'new') {
+function notifyBooked(b, req, kind = 'new') { const old = b.rescheduledFrom && db.bookings[b.rescheduledFrom]; if (old) gcalRemove(old);
+  gcalAdd(b).finally(() => sendBooked(b, req, kind)); }
+function sendBooked(b, req, kind) {
   const ev = db.events[b.event], u = db.users[b.owner]; if (!ev || !u) return; const inv = ics([b], 'REQUEST', ev.title);
   const rows = tz => [['What', ev.title], ['When', fmtWhen(b.start, tz)], ['Who', `${u.display || u.name} and ${b.invitee.name}`], ['Where', locText(ev, b) || '—'], ...(b.invitee.guests && b.invitee.guests.length ? [['Guests', b.invitee.guests.join(', ')]] : []), ...(b.invitee.notes ? [['Notes', b.invitee.notes]] : [])];
   for (const g of b.invitee.guests || []) mail(g, `${kind === 'rescheduled' ? 'Updated' : 'Invitation'}: ${ev.title} with ${u.display || u.name}`, card(`${b.invitee.name} added you to a meeting`, rows(b.invitee.tz || u.tz)), inv);
   mail(b.invitee.email, `${kind === 'rescheduled' ? 'Updated' : 'Confirmed'}: ${ev.title} with ${u.display || u.name}`, card(kind === 'rescheduled' ? 'Your meeting has a new time' : 'You are scheduled', rows(b.invitee.tz || u.tz), ['Reschedule or cancel', b.manage]), inv);
   if (u.email && u.notify !== false) mail(u.email, `${kind === 'rescheduled' ? 'Rescheduled' : 'New event'}: ${b.invitee.name} — ${ev.title}`, card(kind === 'rescheduled' ? 'A meeting was rescheduled' : 'New meeting booked', [...rows(u.tz), ['Email', b.invitee.email], ...Object.entries(b.invitee.answers || {}).map(([k, v]) => [k, v])], ['Open Slotly', base(req) + '/app']), inv);
 }
-function notifyCancelled(b, by, req) {
+function notifyCancelled(b, by, req) { gcalRemove(b);
   const ev = db.events[b.event] || {}, u = db.users[b.owner] || {}, inv = ics([b], 'CANCEL', ev.title);
   const rows = tz => [['What', ev.title], ['When', fmtWhen(b.start, tz)], ['Cancelled by', by === 'host' ? (u.display || u.name) : b.invitee.name], ...(b.reason ? [['Reason', b.reason]] : [])];
   for (const g of b.invitee.guests || []) mail(g, `Cancelled: ${ev.title} with ${u.display || u.name}`, card('This meeting was cancelled', rows(b.invitee.tz || u.tz)), inv);
@@ -188,7 +226,8 @@ const userOf = req => { const t = (req.headers.authorization || '').replace(/^Be
 async function body(req) { let n = 0; const ch = []; for await (const c of req) { n += c.length; if (n > 2e5) throw new Error('too big'); ch.push(c); } try { return JSON.parse(Buffer.concat(ch).toString() || '{}'); } catch { return {}; } }
 const rate = new Map(); const limited = (key, max, ms) => { const a = (rate.get(key) || []).filter(t => Date.now() - t < ms); if (a.length >= max) return true; a.push(Date.now()); rate.set(key, a); return false; };
 const meOut = u => ({ name: u.name, display: u.display || u.name, email: u.email || '', tz: u.tz || 'UTC', welcome: u.welcome || '', color: u.color || '#0b6e4f', avatar: u.avatar || '', ics: u.ics || '', icsError: u.icsError || null, notify: u.notify !== false,
-  feed: u.feed, plan: planOf(u), planUntil: planOf(u) === 'free' ? null : u.planUntil, canManage: !!(STRIPE && u.customer), email_on: !!RESEND });
+  feed: u.feed, plan: planOf(u), planUntil: planOf(u) === 'free' ? null : u.planUntil, canManage: !!(STRIPE && u.customer), email_on: !!RESEND,
+  google: { ready: !!GOOGLE_ID, connected: !!(u.google && u.google.refresh), email: (u.google && u.google.email) || '', error: (u.google && u.google.error) || '' } });
 const evOut = e => ({ id: e.id, slug: e.slug, title: e.title, duration: e.duration, description: e.description || '', color: e.color, location: e.location || { type: 'meet' }, schedule: e.schedule, bufBefore: e.bufBefore || 0, bufAfter: e.bufAfter || 0,
   notice: e.notice ?? 240, maxPerDay: e.maxPerDay || 0, window: e.window || 60, increment: e.increment || 0, questions: e.questions || [], seats: e.seats || 1, active: e.active !== false, secret: !!e.secret, reminders: e.reminders !== false, guests: e.guests !== false, created: e.created, kind: e.kind || 'solo', hosts: e.hosts || [], redirect: e.redirect || '' });
 const pollOut = (p, owner) => ({ id: p.id, title: p.title, duration: p.duration, note: p.note || '', options: p.options, status: p.status, booked: p.booked ?? null, created: p.created,
@@ -219,6 +258,18 @@ const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://x'), p = url.pathname;
   res.setHeader('X-Content-Type-Options', 'nosniff'); res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
   try {
+    if (p === '/google/callback' && req.method === 'GET') { // Google sends the host back here after they allow calendar access
+      const st = (db.gstates || {})[url.searchParams.get('state') || ''], back = msg => { res.writeHead(302, { Location: '/app/integrations?google=' + msg }); res.end(); };
+      if (!st || Date.now() - st.at > 15 * MIN || !db.users[st.user]) return back('expired'); delete db.gstates[url.searchParams.get('state')];
+      if (!url.searchParams.get('code')) { save(); return back('cancelled'); }
+      const r = await fetch(G_TOKEN, { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: new URLSearchParams({ code: url.searchParams.get('code'), client_id: GOOGLE_ID, client_secret: GOOGLE_SECRET, redirect_uri: base(req) + '/google/callback', grant_type: 'authorization_code' }), signal: AbortSignal.timeout(10000) });
+      const j = await r.json().catch(() => ({})); if (!r.ok || !j.access_token) { console.error('google token', j.error); save(); return back('failed'); }
+      const u = db.users[st.user], old = u.google || {}; let email = '';
+      try { email = JSON.parse(Buffer.from(String(j.id_token || '').split('.')[1] || '', 'base64url').toString()).email || ''; } catch (e) {}
+      u.google = { refresh: j.refresh_token || old.refresh || '', access: j.access_token, exp: Date.now() + (j.expires_in || 3600) * 1000, email, error: '' };
+      if (!u.google.refresh) { u.google.error = 'Google did not give lasting access. Remove Slotly in your Google account settings and connect again.'; }
+      gBusyCache.delete(u.name); save(); return back(u.google.refresh ? 'ok' : 'failed');
+    }
     if (p.startsWith('/api/')) {
       const me = userOf(req), b = ['POST', 'PUT', 'DELETE'].includes(req.method) ? await body(req) : {}, ip = String(req.headers['x-forwarded-for'] || req.socket.remoteAddress).split(',')[0].trim();
       const M = (m, re) => req.method === m && (typeof re === 'string' ? p === re : p.match(re)); let m;
@@ -293,12 +344,16 @@ const server = http.createServer(async (req, res) => {
         const t = id(24); db.sessions[t] = name; save(); return send(res, 200, { token: t, me: meOut(db.users[name]) });
       }
       if (!me) return send(res, 401, { error: 'Please log in.' });
+      if (M('POST', '/api/google/connect')) { if (!GOOGLE_ID) return send(res, 400, { error: 'Google Calendar is not set up on this server yet.' });
+        const s = id(18); db.gstates = db.gstates || {}; for (const [k, v] of Object.entries(db.gstates)) if (Date.now() - v.at > 15 * MIN) delete db.gstates[k]; db.gstates[s] = { user: me.name, at: Date.now() }; save();
+        return send(res, 200, { url: G_AUTH + '?' + new URLSearchParams({ client_id: GOOGLE_ID, redirect_uri: base(req) + '/google/callback', response_type: 'code', scope: GSCOPE, access_type: 'offline', prompt: 'consent', include_granted_scopes: 'true', state: s, ...(me.email ? { login_hint: me.email } : {}) }) }); }
+      if (M('POST', '/api/google/disconnect')) { const g = me.google; if (g && g.refresh) fetch('https://oauth2.googleapis.com/revoke?token=' + encodeURIComponent(g.refresh), { method: 'POST' }).catch(() => {}); delete me.google; gBusyCache.delete(me.name); save(); return send(res, 200, meOut(me)); }
       if (M('GET', '/api/me')) { await refreshPlan(me); return send(res, 200, meOut(me)); }
       if (M('POST', '/api/logout')) { delete db.sessions[(req.headers.authorization || '').replace(/^Bearer /, '')]; save(); return send(res, 200, { ok: true }); }
       if (M('PUT', '/api/me')) {
         if (b.display !== undefined) me.display = clean(b.display, 60) || me.name; if (b.email !== undefined) { const e = clean(b.email, 120).toLowerCase(); if (e && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(e)) return send(res, 400, { error: 'That email does not look right.' }); me.email = e; }
         if (b.tz !== undefined && tzOk(b.tz)) me.tz = b.tz; if (b.welcome !== undefined) me.welcome = clean(b.welcome, 500); if (b.color && /^#[0-9a-f]{6}$/i.test(b.color)) me.color = b.color; if (b.notify !== undefined) me.notify = !!b.notify;
-        if (b.ics !== undefined) { const v = clean(b.ics, 1000); if (v && !/^(https?|webcal):\/\//.test(v)) return send(res, 400, { error: 'Paste the secret iCal address (it starts with https://).' }); if (v && planOf(me) === 'free') return send(res, 402, { error: 'Calendar sync is part of Standard.', needPlan: true }); me.ics = v; me.icsError = null; icsCache.delete(v);
+        if (b.ics !== undefined) { const v = clean(b.ics, 1000); if (v && !/^(https?|webcal):\/\//.test(v)) return send(res, 400, { error: 'Paste the secret iCal address (it starts with https://).' }); me.ics = v; me.icsError = null; icsCache.delete(v);
           if (v) { const busy = await hostBusy(me, Date.now(), Date.now() + 14 * DAY); save(); if (me.icsError) return send(res, 400, { error: me.icsError + '. Check the link and try again.' }); return send(res, 200, { ...meOut(me), busyCount: busy.length }); } }
         if (b.feedReset) me.feed = id(16); save(); return send(res, 200, meOut(me));
       }
