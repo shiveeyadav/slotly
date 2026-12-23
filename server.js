@@ -215,6 +215,11 @@ async function stripe(pathname, form) {
   const r = await fetch((process.env.STRIPE_API || 'https://api.stripe.com/v1/') + pathname, { method: form ? 'POST' : 'GET', headers: { Authorization: 'Bearer ' + STRIPE, ...(form ? { 'Content-Type': 'application/x-www-form-urlencoded' } : {}) }, body: form ? new URLSearchParams(form) : undefined });
   const j = await r.json(); if (!r.ok) throw new Error((j.error && j.error.message) || 'Payment service error'); return j;
 }
+// Paid events: the host connects their own Stripe account (secret or restricted key), the invitee pays the host directly.
+const CUR = ['usd', 'gbp', 'eur', 'inr', 'cad', 'aud'];
+async function hostStripe(u, p, form) { const r = await fetch((process.env.STRIPE_API || 'https://api.stripe.com/v1/') + p, { method: form ? 'POST' : 'GET', headers: { Authorization: 'Bearer ' + u.stripeKey, ...(form ? { 'Content-Type': 'application/x-www-form-urlencoded' } : {}) }, body: form ? new URLSearchParams(form) : undefined, signal: AbortSignal.timeout(15000) });
+  const j = await r.json(); if (!r.ok) throw new Error((j.error && j.error.message) || 'Stripe error'); return j; }
+async function refundBooking(bk) { const u = db.users[bk.owner]; if (!bk.paid || bk.refunded || !u || !u.stripeKey) return; try { await hostStripe(u, 'refunds', { payment_intent: bk.paid.pi }); bk.refunded = Date.now(); save(); } catch (e) { bk.refundError = e.message; save(); } }
 const periodEnd = sub => 1000 * (sub.current_period_end || (sub.items && sub.items.data && sub.items.data[0] && sub.items.data[0].current_period_end) || 0);
 async function refreshPlan(u) { if (!STRIPE || !u.sub || planOf(u) !== 'free' || Date.now() - (u.subChecked || 0) < 36e5) return; u.subChecked = Date.now();
   try { const sub = await stripe('subscriptions/' + encodeURIComponent(u.sub)); if (['active', 'trialing'].includes(sub.status)) u.planUntil = periodEnd(sub) + 36e5 * 6; else if (sub.status === 'canceled') u.sub = null; save(); } catch (_) {} }
@@ -227,12 +232,13 @@ async function body(req) { let n = 0; const ch = []; for await (const c of req) 
 const rate = new Map(); const limited = (key, max, ms) => { const a = (rate.get(key) || []).filter(t => Date.now() - t < ms); if (a.length >= max) return true; a.push(Date.now()); rate.set(key, a); return false; };
 const meOut = u => ({ name: u.name, display: u.display || u.name, email: u.email || '', tz: u.tz || 'UTC', welcome: u.welcome || '', color: u.color || '#0b6e4f', avatar: u.avatar || '', ics: u.ics || '', icsError: u.icsError || null, notify: u.notify !== false,
   feed: u.feed, plan: planOf(u), planUntil: planOf(u) === 'free' ? null : u.planUntil, canManage: !!(STRIPE && u.customer), email_on: !!RESEND,
-  google: { ready: !!GOOGLE_ID, connected: !!(u.google && u.google.refresh), email: (u.google && u.google.email) || '', error: (u.google && u.google.error) || '' } });
+  google: { ready: !!GOOGLE_ID, connected: !!(u.google && u.google.refresh), email: (u.google && u.google.email) || '', error: (u.google && u.google.error) || '' },
+  pay: { connected: !!u.stripeKey, test: /_test_/.test(u.stripeKey || ''), account: u.stripeAccount || '' } });
 const evOut = e => ({ id: e.id, slug: e.slug, title: e.title, duration: e.duration, description: e.description || '', color: e.color, location: e.location || { type: 'meet' }, schedule: e.schedule, bufBefore: e.bufBefore || 0, bufAfter: e.bufAfter || 0,
-  notice: e.notice ?? 240, maxPerDay: e.maxPerDay || 0, window: e.window || 60, increment: e.increment || 0, questions: e.questions || [], seats: e.seats || 1, active: e.active !== false, secret: !!e.secret, reminders: e.reminders !== false, guests: e.guests !== false, created: e.created, kind: e.kind || 'solo', hosts: e.hosts || [], redirect: e.redirect || '' });
+  notice: e.notice ?? 240, maxPerDay: e.maxPerDay || 0, window: e.window || 60, increment: e.increment || 0, questions: e.questions || [], seats: e.seats || 1, active: e.active !== false, secret: !!e.secret, reminders: e.reminders !== false, guests: e.guests !== false, created: e.created, kind: e.kind || 'solo', hosts: e.hosts || [], redirect: e.redirect || '', price: e.price || 0, currency: e.currency || 'usd' });
 const pollOut = (p, owner) => ({ id: p.id, title: p.title, duration: p.duration, note: p.note || '', options: p.options, status: p.status, booked: p.booked ?? null, created: p.created,
   votes: Object.values(p.votes).map(v => ({ name: v.name, yes: v.yes, ...(owner ? { email: v.email } : {}) })), counts: p.options.map((_, i) => Object.values(p.votes).filter(v => v.yes.includes(i)).length) });
-const bOut = (b, host) => { const ev = db.events[b.event] || (b.poll && db.polls && db.polls[b.poll] ? { title: db.polls[b.poll].title, color: '#7c3aed' } : {}), hu = db.users[b.owner] || {}; return { hostName: hu.display || hu.name || '', hostUser: b.owner, cohosts: b.cohosts || [], id: b.id, event: b.event, eventTitle: ev.title, color: ev.color, start: b.start, end: b.end, status: b.status, invitee: host ? b.invitee : { name: b.invitee.name, tz: b.invitee.tz }, location: locText(ev, b), reason: b.reason || '', created: b.created, noShow: !!b.noShow, ...(host ? { manage: b.manage } : {}) }; };
+const bOut = (b, host) => { const ev = db.events[b.event] || (b.poll && db.polls && db.polls[b.poll] ? { title: db.polls[b.poll].title, color: '#7c3aed' } : {}), hu = db.users[b.owner] || {}; return { hostName: hu.display || hu.name || '', hostUser: b.owner, cohosts: b.cohosts || [], id: b.id, event: b.event, eventTitle: ev.title, color: ev.color, start: b.start, end: b.end, status: b.status, invitee: host ? b.invitee : { name: b.invitee.name, tz: b.invitee.tz }, location: locText(ev, b), reason: b.reason || '', created: b.created, noShow: !!b.noShow, paid: b.paid ? { amount: b.paid.amount, currency: b.paid.currency, refunded: !!b.refunded } : null, ...(host ? { manage: b.manage } : {}) }; };
 const slugify = s => clean(s, 60).toLowerCase().normalize('NFKD').replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 40) || 'meeting';
 function sanitizeEvent(b, e, owner) {
   const durs = Math.round(+b.duration); if (!(durs >= 5 && durs <= 720)) throw new Error('Duration: 5–720 minutes.');
@@ -245,6 +251,7 @@ function sanitizeEvent(b, e, owner) {
   return { title, slug, duration: durs, description: clean(b.description, 2000), color: /^#[0-9a-f]{6}$/i.test(b.color) ? b.color : '#0b6e4f', location: loc, schedule: sch, bufBefore: n(b.bufBefore, 0, 240, 0), bufAfter: n(b.bufAfter, 0, 240, 0),
     notice: n(b.notice, 0, 43200, 240), maxPerDay: n(b.maxPerDay, 0, 100, 0), window: n(b.window, 1, 365, 60), increment: n(b.increment, 0, 240, 0), questions: qs, seats: n(b.seats, 1, 500, 1), active: b.active !== false, secret: !!b.secret, reminders: b.reminders !== false, guests: b.guests !== false,
     redirect: /^https:\/\/[^\s]{3,}$/.test(String(b.redirect || '').trim()) ? clean(b.redirect, 500) : '', // after booking, send people to this page (like Calendly)
+    price: Math.max(0, Math.min(100000, Math.round((+b.price || 0) * 100) / 100)), currency: CUR.includes(b.currency) ? b.currency : 'usd',
     kind: ['roundrobin', 'collective'].includes(b.kind) ? b.kind : 'solo', hosts: (Array.isArray(b.hosts) ? b.hosts : []).map(x => clean(x, 30).toLowerCase()).filter(x => db.users[x]).slice(0, 30) };
 }
 function sanitizeSchedule(b) {
@@ -298,16 +305,35 @@ const server = http.createServer(async (req, res) => {
         const free = await slotsAll(ev, start - 1, start + 1, old && old.id); if (!free.includes(start)) return send(res, 409, { error: 'Sorry, that time was just taken. Please pick another.' });
         const host = ev.kind === 'roundrobin' ? await pickHost(ev, start, old && old.id) : u.name; if (!host) return send(res, 409, { error: 'Sorry, that time was just taken. Please pick another.' });
         const bk = { id: id(8), token: id(12), event: ev.id, owner: host, ...(ev.kind === 'collective' ? { cohosts: teamHosts(ev).filter(n => n !== u.name) } : {}), ...(b.form ? { form: clean(b.form, 20) } : {}), start, end: start + ev.duration * MIN, status: 'confirmed', created: Date.now(), invitee: { name, email, tz, notes: clean(b.notes, 1000), phone: clean(b.phone, 40), location: clean(b.location, 200), answers, ...(guests.length ? { guests } : {}) } };
-        bk.manage = base(req) + '/booking/' + bk.id + '?t=' + bk.token; db.bookings[bk.id] = bk; if (once) { once.used = Date.now(); once.booking = bk.id; bk.once = true; }
+        bk.manage = base(req) + '/booking/' + bk.id + '?t=' + bk.token;
+        const hu = db.users[ev.owner];
+        if (ev.price > 0 && !old) { // paid event: hold the time for 20 minutes while the invitee pays the host on Stripe
+          if (!hu || !hu.stripeKey || planOf(hu) === 'free') return send(res, 409, { error: 'This host cannot take payments right now. Please contact them.' });
+          bk.status = 'pending'; bk.holdUntil = Date.now() + 20 * MIN; db.bookings[bk.id] = bk; save();
+          try { const cs = await hostStripe(hu, 'checkout/sessions', { mode: 'payment', customer_email: email, 'metadata[booking]': bk.id, 'payment_intent_data[metadata][booking]': bk.id, success_url: bk.manage + '&paid={CHECKOUT_SESSION_ID}', cancel_url: base(req) + '/' + u.name + '/' + ev.slug, expires_at: String(Math.floor(Date.now() / 1000) + 31 * 60),
+              'line_items[0][quantity]': '1', 'line_items[0][price_data][currency]': ev.currency || 'usd', 'line_items[0][price_data][unit_amount]': String(Math.round(ev.price * 100)), 'line_items[0][price_data][product_data][name]': (ev.title + ' with ' + (hu.display || hu.name)).slice(0, 200), 'line_items[0][price_data][product_data][description]': new Date(start).toUTCString().slice(0, 22) + ' UTC' });
+            bk.checkout = cs.id; if (once) { once.used = Date.now(); once.booking = bk.id; bk.once = true; } save(); return send(res, 200, { pay: cs.url, booking: { id: bk.id } }); }
+          catch (e) { delete db.bookings[bk.id]; save(); return send(res, 502, { error: 'Payment could not start: ' + e.message }); } }
+        if (old && old.paid) { bk.paid = old.paid; delete old.paid; } // a paid meeting keeps its payment when moved
+        db.bookings[bk.id] = bk; if (once) { once.used = Date.now(); once.booking = bk.id; bk.once = true; }
         if (old && !guests.length && old.invitee.guests) bk.invitee.guests = old.invitee.guests;
         if (old) { old.status = 'cancelled'; old.reason = 'Rescheduled'; old.rescheduledTo = bk.id; bk.rescheduledFrom = old.id; bk.seq = (old.seq || 0) + 1; }
         save(); notifyBooked(bk, req, old ? 'rescheduled' : 'new'); if (!old) flowsFor(bk, 'booked').forEach(w => runWorkflow(w, bk));
         return send(res, 200, { booking: { ...bOut(bk), manage: bk.manage, token: bk.token }, emailed: !!RESEND });
       }
+      if ((m = M('POST', /^\/api\/booking\/([\w-]+)\/paid$/))) { const bk = db.bookings[m[1]]; if (!bk || bk.token !== b.token) return send(res, 404, { error: 'Booking not found.' });
+        if (bk.status === 'confirmed' && bk.paid) return send(res, 200, { booking: bOut(bk), emailed: !!RESEND });
+        const ev = db.events[bk.event] || {}, hu = db.users[ev.owner]; if (!hu || !hu.stripeKey || !bk.checkout) return send(res, 400, { error: 'No payment to check.' });
+        try { const cs = await hostStripe(hu, 'checkout/sessions/' + encodeURIComponent(bk.checkout)); if (cs.payment_status !== 'paid' || (cs.metadata || {}).booking !== bk.id) return send(res, 402, { error: 'The payment has not gone through yet.' });
+          bk.paid = { amount: cs.amount_total / 100, currency: cs.currency, pi: cs.payment_intent, at: Date.now() };
+          if (bk.status !== 'pending' && bk.status !== 'expired') return send(res, 200, { booking: bOut(bk) });
+          if (bk.status === 'expired') { const free = await slotsAll(ev, bk.start - 1, bk.start + 1, bk.id); if (!free.includes(bk.start)) { bk.status = 'cancelled'; bk.reason = 'The time was taken while paying. Your payment was refunded.'; save(); await refundBooking(bk); return send(res, 409, { error: bk.reason }); } }
+          bk.status = 'confirmed'; delete bk.holdUntil; save(); notifyBooked(bk, req, 'new'); flowsFor(bk, 'booked').forEach(w => runWorkflow(w, bk)); return send(res, 200, { booking: bOut(bk), emailed: !!RESEND }); }
+        catch (e) { return send(res, 502, { error: e.message }); } }
       if ((m = M('GET', /^\/api\/booking\/([\w-]+)$/))) { const bk = db.bookings[m[1]]; if (!bk || bk.token !== url.searchParams.get('t')) return send(res, 404, { error: 'Booking not found.' }); const ev = db.events[bk.event] || {}, u = db.users[bk.owner] || {};
         return send(res, 200, { booking: { ...bOut(bk), invitee: { name: bk.invitee.name, email: bk.invitee.email, tz: bk.invitee.tz } }, event: { title: ev.title, slug: ev.slug, duration: ev.duration, color: ev.color }, host: { name: u.name, display: u.display || u.name }, rescheduledTo: bk.rescheduledTo || null }); }
       if ((m = M('POST', /^\/api\/booking\/([\w-]+)\/cancel$/))) { const bk = db.bookings[m[1]]; if (!bk || bk.token !== b.token) return send(res, 404, { error: 'Booking not found.' }); if (bk.status !== 'confirmed') return send(res, 400, { error: 'This booking is already cancelled.' });
-        bk.status = 'cancelled'; bk.reason = clean(b.reason, 500); bk.cancelledBy = 'invitee'; bk.seq = (bk.seq || 0) + 1; save(); notifyCancelled(bk, 'invitee', req); flowsFor(bk, 'cancelled').forEach(w => runWorkflow(w, bk)); return send(res, 200, { ok: true }); }
+        bk.status = 'cancelled'; bk.reason = clean(b.reason, 500); bk.cancelledBy = 'invitee'; bk.seq = (bk.seq || 0) + 1; save(); if (bk.paid && (bk.start - Date.now() > 24 * 36e5)) await refundBooking(bk); notifyCancelled(bk, 'invitee', req); flowsFor(bk, 'cancelled').forEach(w => runWorkflow(w, bk)); return send(res, 200, { ok: true }); }
 
       // ----- routing forms (public) -----
       // ---------- Meeting polls (like Calendly): the host offers a few times, people vote, the host books the winner ----------
@@ -371,6 +397,11 @@ const server = http.createServer(async (req, res) => {
         if (b.tz !== undefined && tzOk(b.tz)) me.tz = b.tz; if (b.welcome !== undefined) me.welcome = clean(b.welcome, 500); if (b.color && /^#[0-9a-f]{6}$/i.test(b.color)) me.color = b.color; if (b.notify !== undefined) me.notify = !!b.notify;
         if (b.ics !== undefined) { const v = clean(b.ics, 1000); if (v && !/^(https?|webcal):\/\//.test(v)) return send(res, 400, { error: 'Paste the secret iCal address (it starts with https://).' }); me.ics = v; me.icsError = null; icsCache.delete(v);
           if (v) { const busy = await hostBusy(me, Date.now(), Date.now() + 14 * DAY); save(); if (me.icsError) return send(res, 400, { error: me.icsError + '. Check the link and try again.' }); return send(res, 200, { ...meOut(me), busyCount: busy.length }); } }
+        if (b.stripeKey !== undefined) { const k = String(b.stripeKey || '').trim();
+          if (!k) { delete me.stripeKey; delete me.stripeAccount; }
+          else { if (!/^(sk|rk)_(live|test)_[A-Za-z0-9]{10,}$/.test(k)) return send(res, 400, { error: 'That does not look like a Stripe secret key. It starts with sk_live_ or rk_live_.' });
+            try { const t = { stripeKey: k }; await hostStripe(t, 'checkout/sessions?limit=1'); me.stripeKey = k; try { const a = await hostStripe(t, 'account'); me.stripeAccount = (a.settings && a.settings.dashboard && a.settings.dashboard.display_name) || a.email || a.id || ''; } catch (_) { me.stripeAccount = ''; } }
+            catch (e) { return send(res, 400, { error: 'Stripe did not accept this key: ' + e.message + ' If it is a restricted key, give it write access to Checkout Sessions and Refunds.' }); } } }
         if (b.feedReset) me.feed = id(16); save(); return send(res, 200, meOut(me));
       }
 
@@ -380,6 +411,9 @@ const server = http.createServer(async (req, res) => {
         const e = m ? db.events[m[1]] : null; if (m && (!e || e.owner !== me.name)) return send(res, 404, { error: 'Event type not found' });
         const activeCount = Object.values(db.events).filter(x => x.owner === me.name && x.active !== false && x.id !== (e && e.id)).length;
         let v; try { v = sanitizeEvent(b, e, me.name); } catch (er) { return send(res, 400, { error: er.message }); }
+        if (v.price > 0 && planOf(me) === 'free') return send(res, 402, { error: 'Taking payments for bookings is part of the Standard plan.', needPlan: true });
+        if (v.price > 0 && !me.stripeKey) return send(res, 400, { error: 'Connect your Stripe account first (Calendar & integrations → Take payments), then set a price.' });
+        if (v.price > 0 && v.seats > 1) return send(res, 400, { error: 'Paid events work with one seat per time for now.' });
         if (v.kind !== 'solo' && planOf(me) !== 'teams') return send(res, 402, { error: 'Round robin and collective team events are part of the Teams plan.', needPlan: true });
         if (v.active && activeCount >= PLANS[planOf(me)].events) return send(res, 402, { error: 'The Free plan has 1 active event type. Turn another one off, or upgrade to Standard for unlimited.', needPlan: true });
         const out = e ? Object.assign(e, v) : (db.events[id(6)] = { id: null, owner: me.name, created: Date.now(), ...v }); if (!out.id) out.id = Object.keys(db.events).find(k => db.events[k] === out);
@@ -403,7 +437,7 @@ const server = http.createServer(async (req, res) => {
       // ----- meetings -----
       if (M('GET', '/api/bookings')) return send(res, 200, { bookings: Object.values(db.bookings).filter(x => (x.owner === me.name || (x.cohosts || []).includes(me.name) || (db.events[x.event] || {}).owner === me.name) && x.status !== 'expired').sort((a, c) => a.start - c.start).map(x => bOut(x, true)) });
       if ((m = M('POST', /^\/api\/bookings\/([\w-]+)\/cancel$/))) { const bk = db.bookings[m[1]]; if (!bk || !(bk.owner === me.name || (db.events[bk.event] || {}).owner === me.name)) return send(res, 404, { error: 'Meeting not found' }); if (bk.status !== 'confirmed') return send(res, 400, { error: 'Already cancelled.' });
-        bk.status = 'cancelled'; bk.reason = clean(b.reason, 500); bk.cancelledBy = 'host'; bk.seq = (bk.seq || 0) + 1; save(); notifyCancelled(bk, 'host', req); flowsFor(bk, 'cancelled').forEach(w => runWorkflow(w, bk)); return send(res, 200, bOut(bk, true)); }
+        bk.status = 'cancelled'; bk.reason = clean(b.reason, 500); bk.cancelledBy = 'host'; bk.seq = (bk.seq || 0) + 1; save(); await refundBooking(bk); notifyCancelled(bk, 'host', req); flowsFor(bk, 'cancelled').forEach(w => runWorkflow(w, bk)); return send(res, 200, bOut(bk, true)); }
       if ((m = M('POST', /^\/api\/bookings\/([\w-]+)\/noshow$/))) { const bk = db.bookings[m[1]]; if (!bk || bk.owner !== me.name) return send(res, 404, { error: 'Meeting not found' }); bk.noShow = !bk.noShow; save(); return send(res, 200, { noShow: bk.noShow }); }
 
       // ----- team (Teams plan): members host round robin and collective events -----
