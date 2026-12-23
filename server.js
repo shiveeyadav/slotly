@@ -273,7 +273,7 @@ const server = http.createServer(async (req, res) => {
     if (p.startsWith('/api/')) {
       const me = userOf(req), b = ['POST', 'PUT', 'DELETE'].includes(req.method) ? await body(req) : {}, ip = String(req.headers['x-forwarded-for'] || req.socket.remoteAddress).split(',')[0].trim();
       const M = (m, re) => req.method === m && (typeof re === 'string' ? p === re : p.match(re)); let m;
-      if (M('GET', '/api/info')) return send(res, 200, { payments: !!STRIPE, email: !!RESEND, currency: CURRENCY, plans: Object.entries(PLANS).map(([k, v]) => ({ id: k, ...v })) });
+      if (M('GET', '/api/info')) return send(res, 200, { payments: !!STRIPE, email: !!RESEND, google: !!GOOGLE_ID, currency: CURRENCY, plans: Object.entries(PLANS).map(([k, v]) => ({ id: k, ...v })) });
 
       // ----- public booking -----
       if ((m = M('GET', /^\/api\/p\/([a-z0-9_-]+)$/))) { const u = db.users[m[1]]; if (!u) return send(res, 404, { error: 'This page does not exist.' });

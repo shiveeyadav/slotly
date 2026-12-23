@@ -42,6 +42,6 @@ with sync_playwright() as p:
         fe=pg.input_value('input[readonly]'); ok(urllib.request.urlopen(fe).read().startswith(b'BEGIN:VCALENDAR'),name+' calendar feed')
         # free plan: more event types allowed (Calendly free allows only 1)
         pg.goto(U+'/app/events/new'); pg.fill('#et','Demo '+name); pg.click('#esave'); pg.wait_for_timeout(700); ok('Upgrade' not in (pg.text_content('#mcard') or '') if pg.locator('#mcard').count() else True,name+' free plan: second event type allowed')
-        pg.goto(U+'/app/integrations'); pg.wait_for_selector('#gcon'); ok(pg.is_disabled('#gcon') and 'not switched on' in pg.text_content('body'),name+' Google button explains when not set up')
+        pg.goto(U+'/app/integrations'); pg.wait_for_selector('#icss'); ok(pg.locator('#gcon').count()==0,name+' no dead Google button when Google is not set up')
         ok(not errs,name+' no errors '+str(errs[:3]))
     br.close()
