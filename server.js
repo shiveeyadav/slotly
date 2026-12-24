@@ -173,7 +173,34 @@ async function mail(to, subject, html, attach) {
 }
 const h = s => String(s ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 function card(title, rows, btn) { return `<div style="font-family:Inter,Arial,sans-serif;max-width:520px;margin:0 auto;padding:24px;color:#14161f"><h2 style="margin:0 0 16px">${h(title)}</h2><table style="border-collapse:collapse;width:100%">${rows.map(([k, v]) => `<tr><td style="padding:6px 0;color:#6a6f80;width:110px;vertical-align:top">${h(k)}</td><td style="padding:6px 0">${h(v)}</td></tr>`).join('')}</table>${btn ? `<p style="margin-top:20px"><a href="${h(btn[1])}" style="background:#0b6e4f;color:#fff;padding:10px 18px;border-radius:999px;text-decoration:none">${h(btn[0])}</a></p>` : ''}<p style="color:#9aa0ad;font-size:12px;margin-top:28px">Sent by Slotly</p></div>`; }
-function notifyBooked(b, req, kind = 'new') { const old = b.rescheduledFrom && db.bookings[b.rescheduledFrom]; if (old) gcalRemove(old);
+// Webhooks (like Calendly's): the host adds URLs; Slotly POSTs JSON when someone books, cancels or is marked a no-show.
+// Signed: header Slotly-Signature "t=<unix>,v1=<hex HMAC-SHA256(secret, t + '.' + body)>".
+const HOOK_EVENTS = ['invitee.created', 'invitee.canceled', 'invitee.no_show'];
+const privateIp = a => /^(127\.|10\.|0\.|169\.254\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|::1$|::$|f[cd]|fe80|::ffff:(127|10|192\.168|169\.254)\.)/i.test(a);
+async function hookUrlOk(v) {
+  let u; try { u = new URL(v); } catch (e) { return 'That address does not look right.'; }
+  if (!/^https?:$/.test(u.protocol)) return 'The address must start with https://';
+  if (process.env.ALLOW_PRIVATE_HOOKS === '1') return '';
+  if (u.protocol !== 'https:') return 'Use an https:// address.';
+  try { const all = await require('dns').promises.lookup(u.hostname, { all: true }); if (!all.length || all.some(x => privateIp(x.address))) return 'That address points to a private network.'; } catch (e) { return 'We could not find that website.'; }
+  return '';
+}
+function hookBody(b, type) {
+  const ev = db.events[b.event] || (b.poll && db.polls && db.polls[b.poll] ? { title: db.polls[b.poll].title } : {}), u = db.users[b.owner] || {};
+  return { event: type, created_at: new Date().toISOString(), payload: { booking_id: b.id, status: b.status, event_type: { title: ev.title || '', slug: ev.slug || '', duration: ev.duration || Math.round((b.end - b.start) / MIN) }, start_time: new Date(b.start).toISOString(), end_time: new Date(b.end).toISOString(),
+    host: { name: u.display || u.name || b.owner, email: u.email || '' }, invitee: { name: b.invitee.name, email: b.invitee.email, timezone: b.invitee.tz || '', phone: b.invitee.phone || '', notes: b.invitee.notes || '', answers: b.invitee.answers || [], guests: b.invitee.guests || [] },
+    location: (db.events[b.event] && locText(db.events[b.event], b)) || '', manage_url: b.manage || '', rescheduled: !!b.rescheduledFrom, cancel_reason: b.reason || '', canceled_by: b.cancelledBy || '', no_show: !!b.noShow, paid: !!b.paid } };
+}
+async function postHook(h, body) {
+  const raw = JSON.stringify(body), t = Math.floor(Date.now() / 1000), sig = crypto.createHmac('sha256', h.secret).update(t + '.' + raw).digest('hex');
+  const bad = await hookUrlOk(h.url); if (bad) { h.last = { at: Date.now(), ok: false, status: bad }; return h.last; }
+  try { const r = await fetch(h.url, { method: 'POST', redirect: 'manual', headers: { 'Content-Type': 'application/json', 'User-Agent': 'Slotly-Webhooks', 'Slotly-Signature': `t=${t},v1=${sig}` }, body: raw, signal: AbortSignal.timeout(8000) });
+    h.last = { at: Date.now(), ok: r.ok, status: 'HTTP ' + r.status }; } catch (e) { h.last = { at: Date.now(), ok: false, status: 'Could not reach it' }; }
+  save(); return h.last;
+}
+function fireHooks(b, type) { const owners = [b.owner, ...(b.cohosts || [])]; for (const n of owners) for (const h of (db.users[n] && db.users[n].hooks) || []) if (h.events.includes(type)) postHook(h, hookBody(b, type)); }
+const hookOut = h => ({ id: h.id, url: h.url, events: h.events, secret: h.secret, last: h.last || null });
+function notifyBooked(b, req, kind = 'new') { const old = b.rescheduledFrom && db.bookings[b.rescheduledFrom]; if (old) gcalRemove(old); fireHooks(b, 'invitee.created');
   gcalAdd(b).finally(() => sendBooked(b, req, kind)); }
 function sendBooked(b, req, kind) {
   const ev = db.events[b.event], u = db.users[b.owner]; if (!ev || !u) return; const inv = ics([b], 'REQUEST', ev.title);
@@ -182,7 +209,7 @@ function sendBooked(b, req, kind) {
   mail(b.invitee.email, `${kind === 'rescheduled' ? 'Updated' : 'Confirmed'}: ${ev.title} with ${u.display || u.name}`, card(kind === 'rescheduled' ? 'Your meeting has a new time' : 'You are scheduled', rows(b.invitee.tz || u.tz), ['Reschedule or cancel', b.manage]), inv);
   if (u.email && u.notify !== false) mail(u.email, `${kind === 'rescheduled' ? 'Rescheduled' : 'New event'}: ${b.invitee.name} — ${ev.title}`, card(kind === 'rescheduled' ? 'A meeting was rescheduled' : 'New meeting booked', [...rows(u.tz), ['Email', b.invitee.email], ...Object.entries(b.invitee.answers || {}).map(([k, v]) => [k, v])], ['Open Slotly', base(req) + '/app']), inv);
 }
-function notifyCancelled(b, by, req) { gcalRemove(b);
+function notifyCancelled(b, by, req) { gcalRemove(b); fireHooks(b, 'invitee.canceled');
   const ev = db.events[b.event] || {}, u = db.users[b.owner] || {}, inv = ics([b], 'CANCEL', ev.title);
   const rows = tz => [['What', ev.title], ['When', fmtWhen(b.start, tz)], ['Cancelled by', by === 'host' ? (u.display || u.name) : b.invitee.name], ...(b.reason ? [['Reason', b.reason]] : [])];
   for (const g of b.invitee.guests || []) mail(g, `Cancelled: ${ev.title} with ${u.display || u.name}`, card('This meeting was cancelled', rows(b.invitee.tz || u.tz)), inv);
@@ -395,6 +422,17 @@ const server = http.createServer(async (req, res) => {
       if (M('POST', '/api/google/disconnect')) { const g = me.google; if (g && g.refresh) fetch('https://oauth2.googleapis.com/revoke?token=' + encodeURIComponent(g.refresh), { method: 'POST' }).catch(() => {}); delete me.google; gBusyCache.delete(me.name); save(); return send(res, 200, meOut(me)); }
       if (M('GET', '/api/me')) { await refreshPlan(me); return send(res, 200, meOut(me)); }
       if (M('POST', '/api/logout')) { delete db.sessions[(req.headers.authorization || '').replace(/^Bearer /, '')]; save(); return send(res, 200, { ok: true }); }
+      if (M('GET', '/api/webhooks')) return send(res, 200, { hooks: (me.hooks || []).map(hookOut), events: HOOK_EVENTS });
+      if (M('POST', '/api/webhooks')) {
+        const url = clean(b.url, 500), bad = await hookUrlOk(url); if (bad) return send(res, 400, { error: bad });
+        const events = (Array.isArray(b.events) ? b.events : HOOK_EVENTS).filter(e => HOOK_EVENTS.includes(e)); if (!events.length) return send(res, 400, { error: 'Pick at least one thing to send.' });
+        me.hooks = me.hooks || []; if (me.hooks.length >= 5) return send(res, 400, { error: 'You can have up to 5 webhooks.' });
+        const h = { id: id(8), url, events, secret: 'whsec_' + crypto.randomBytes(18).toString('hex'), created: Date.now() }; me.hooks.push(h); save(); return send(res, 200, { hook: hookOut(h) });
+      }
+      if ((m = M('DELETE', /^\/api\/webhooks\/([\w-]+)$/))) { const n = (me.hooks || []).length; me.hooks = (me.hooks || []).filter(h => h.id !== m[1]); if (me.hooks.length === n) return send(res, 404, { error: 'Webhook not found' }); save(); return send(res, 200, { ok: true }); }
+      if ((m = M('POST', /^\/api\/webhooks\/([\w-]+)\/test$/))) { const h = (me.hooks || []).find(x => x.id === m[1]); if (!h) return send(res, 404, { error: 'Webhook not found' });
+        const now = Date.now(), fake = { id: 'test', owner: me.name, event: '', start: now + 864e5, end: now + 864e5 + 30 * MIN, status: 'confirmed', manage: '', invitee: { name: 'Test Invitee', email: 'test@example.com', tz: me.tz || 'UTC' } };
+        const body = hookBody(fake, 'invitee.created'); body.test = true; body.payload.event_type.title = 'Test meeting'; const last = await postHook(h, body); return send(res, 200, { last }); }
       if (M('PUT', '/api/me')) {
         if (b.display !== undefined) me.display = clean(b.display, 60) || me.name; if (b.email !== undefined) { const e = clean(b.email, 120).toLowerCase(); if (e && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(e)) return send(res, 400, { error: 'That email does not look right.' }); me.email = e; }
         if (b.tz !== undefined && tzOk(b.tz)) me.tz = b.tz; if (b.welcome !== undefined) me.welcome = clean(b.welcome, 500); if (b.color && /^#[0-9a-f]{6}$/i.test(b.color)) me.color = b.color; if (b.notify !== undefined) me.notify = !!b.notify;
@@ -441,7 +479,7 @@ const server = http.createServer(async (req, res) => {
       if (M('GET', '/api/bookings')) return send(res, 200, { bookings: Object.values(db.bookings).filter(x => (x.owner === me.name || (x.cohosts || []).includes(me.name) || (db.events[x.event] || {}).owner === me.name) && x.status !== 'expired').sort((a, c) => a.start - c.start).map(x => bOut(x, true)) });
       if ((m = M('POST', /^\/api\/bookings\/([\w-]+)\/cancel$/))) { const bk = db.bookings[m[1]]; if (!bk || !(bk.owner === me.name || (db.events[bk.event] || {}).owner === me.name)) return send(res, 404, { error: 'Meeting not found' }); if (bk.status !== 'confirmed') return send(res, 400, { error: 'Already cancelled.' });
         bk.status = 'cancelled'; bk.reason = clean(b.reason, 500); bk.cancelledBy = 'host'; bk.seq = (bk.seq || 0) + 1; save(); await refundBooking(bk); notifyCancelled(bk, 'host', req); flowsFor(bk, 'cancelled').forEach(w => runWorkflow(w, bk)); return send(res, 200, bOut(bk, true)); }
-      if ((m = M('POST', /^\/api\/bookings\/([\w-]+)\/noshow$/))) { const bk = db.bookings[m[1]]; if (!bk || bk.owner !== me.name) return send(res, 404, { error: 'Meeting not found' }); bk.noShow = !bk.noShow; save(); return send(res, 200, { noShow: bk.noShow }); }
+      if ((m = M('POST', /^\/api\/bookings\/([\w-]+)\/noshow$/))) { const bk = db.bookings[m[1]]; if (!bk || bk.owner !== me.name) return send(res, 404, { error: 'Meeting not found' }); bk.noShow = !bk.noShow; save(); if (bk.noShow) fireHooks(bk, 'invitee.no_show'); return send(res, 200, { noShow: bk.noShow }); }
 
       // ----- team (Teams plan): members host round robin and collective events -----
       if (M('GET', '/api/team')) { const t = teamOf(me.name), invites = Object.values(db.teams).filter(x => (x.members || {})[me.name]).map(x => ({ owner: x.owner, name: x.name, status: x.members[me.name], ownerDisplay: (db.users[x.owner] || {}).display || x.owner }));

@@ -1,0 +1,26 @@
+// Webhooks: host adds a URL; bookings, cancellations and no-shows are POSTed, signed with the secret.
+const { spawn } = require('child_process'), http = require('http'), fs = require('fs'), crypto = require('crypto');
+const PORT = 3996, B = 'http://127.0.0.1:' + PORT; let pass = 0, fail = 0; const ok = (c, m) => { c ? pass++ : fail++; console.log((c ? 'PASS ' : 'FAIL ') + m); };
+const got = []; const rx = http.createServer((q, r) => { let b = ''; q.on('data', c => b += c); q.on('end', () => { got.push({ sig: q.headers['slotly-signature'], body: b }); r.end('ok'); }); }).listen(4994);
+fs.rmSync('/tmp/slhook', { recursive: true, force: true });
+const srv = spawn('node', ['server.js'], { env: { ...process.env, PORT, DATA_DIR: '/tmp/slhook', PUBLIC_URL: B, ALLOW_PRIVATE_HOOKS: '1' }, stdio: 'ignore' });
+const j = async (p, o = {}, t) => { const r = await fetch(B + '/api/' + p, { method: o.method || (o.body ? 'POST' : 'GET'), headers: { 'Content-Type': 'application/json', ...(t ? { Authorization: 'Bearer ' + t } : {}) }, body: o.body ? JSON.stringify(o.body) : undefined }); return { s: r.status, d: await r.json().catch(() => ({})) }; };
+const wait = n => new Promise(async r => { for (let i = 0; i < 40 && got.length < n; i++) await new Promise(x => setTimeout(x, 100)); r(); });
+(async () => { await new Promise(r => setTimeout(r, 700));
+  const T = (await j('register', { body: { name: 'coachh', password: 'secret1', email: 'c@x.com', tz: 'Europe/London' } })).d.token;
+  let r = await j('webhooks', { body: { url: 'ftp://x' } }, T); ok(r.s === 400, 'bad address refused');
+  r = await j('webhooks', { body: { url: 'http://127.0.0.1:4994/in', events: ['invitee.created', 'invitee.canceled', 'invitee.no_show'] } }, T); const h = r.d.hook; ok(r.s === 200 && h.secret.startsWith('whsec_'), 'webhook added with a secret');
+  r = await j('webhooks/' + h.id + '/test', { body: {} }, T); ok(r.d.last.ok && got.length === 1 && JSON.parse(got[0].body).test === true, 'test webhook delivered');
+  const verify = g => { const [t, v] = g.sig.split(',').map(x => x.split('=')[1]); return crypto.createHmac('sha256', h.secret).update(t + '.' + g.body).digest('hex') === v; };
+  ok(verify(got[0]), 'signature checks out with the secret');
+  const ev = (await j('events', {}, T)).d.events[0], now = Date.now();
+  const slot = (await j(`p/coachh/${ev.slug}/slots?from=${now}&to=${now + 14 * 864e5}&tz=Europe/London`)).d.slots[0];
+  r = await j(`p/coachh/${ev.slug}/book`, { body: { name: 'Ana', email: 'ana@x.com', start: slot, tz: 'Europe/London' } }); const bk = r.d.booking; await wait(2);
+  const b1 = JSON.parse(got[1].body); ok(b1.event === 'invitee.created' && b1.payload.invitee.email === 'ana@x.com' && b1.payload.event_type.slug === ev.slug && b1.payload.start_time === new Date(slot).toISOString(), 'booking sent with invitee, event and time');
+  ok(verify(got[1]), 'booking webhook signed');
+  r = await j(`bookings/${bk.id}/noshow`, { body: {} }, T); await wait(3); ok(JSON.parse(got[2].body).event === 'invitee.no_show', 'no-show sent');
+  r = await j(`bookings/${bk.id}/cancel`, { body: { reason: 'Busy' } }, T); await wait(4); const b3 = JSON.parse(got[3].body); ok(b3.event === 'invitee.canceled' && b3.payload.cancel_reason === 'Busy' && b3.payload.canceled_by === 'host', 'cancellation sent with reason');
+  r = await j('webhooks', {}, T); ok(r.d.hooks[0].last && r.d.hooks[0].last.ok, 'last delivery shown');
+  r = await j('webhooks/' + h.id, { method: 'DELETE' }, T); ok(r.s === 200 && (await j('webhooks', {}, T)).d.hooks.length === 0, 'webhook removed');
+  console.log(`\n${pass} passed, ${fail} failed`); srv.kill(); rx.close(); process.exit(fail ? 1 : 0);
+})();

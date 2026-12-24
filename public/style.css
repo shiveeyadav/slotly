@@ -90,3 +90,5 @@ textarea{resize:vertical}label.lab{display:block;font-weight:700;font-size:13px;
 .stprev{border:1px solid var(--line);border-radius:10px;padding:10px 14px;max-height:220px;overflow:auto;background:#fff}
 @media(max-width:640px){.crow{grid-template-columns:1fr 1fr}.crow span:nth-child(3){display:none}.chead span:nth-child(3){display:none}}
 .cm .dot{width:10px;height:10px;border-radius:50%;display:inline-block}
+
+.hook{display:flex;justify-content:space-between;gap:10px;align-items:center;border:1px solid #e3e8e6;border-radius:10px;padding:10px;margin:6px 0;word-break:break-all}.hook .row{flex-wrap:nowrap}
