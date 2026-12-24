@@ -17,7 +17,7 @@ const G_TOKEN = process.env.GOOGLE_TOKEN_URL || 'https://oauth2.googleapis.com/t
 const GOOGLE_ID = process.env.GOOGLE_CLIENT_ID || '', GOOGLE_SECRET = process.env.GOOGLE_CLIENT_SECRET || ''; // Google Calendar: real two-way sync + Meet links
 const STRIPE = process.env.STRIPE_SECRET_KEY || '', CURRENCY = (process.env.CURRENCY || 'usd').toLowerCase();
 const PLANS = { free: { name: 'Free', price: 0, events: +(process.env.FREE_EVENTS || 1000) }, standard: { name: 'Standard', price: +(process.env.STANDARD_PRICE || 10), events: 1000 }, teams: { name: 'Teams', price: +(process.env.TEAMS_PRICE || 16), events: 1000 } };
-const RESERVED = new Set(['app', 'forgot', 'reset', 'privacy', 'terms', 'google', 'f', 'poll', 'api', 'login', 'signup', 'plans', 'pricing', 'booking', 'cal', 'embed', 'about', 'help', 'admin', 'static', 'u', 'p', 'settings', 'assets', 'favicon.ico', 'icon.svg', 'manifest.webmanifest', 'style.css', 'app.js', 'book.js', 'embed.js']);
+const RESERVED = new Set(['app', 'forgot', 'reset', 'privacy', 'terms', 'google', 'pkg', 'video', 'f', 'poll', 'api', 'login', 'signup', 'plans', 'pricing', 'booking', 'cal', 'embed', 'about', 'help', 'admin', 'static', 'u', 'p', 'settings', 'assets', 'favicon.ico', 'icon.svg', 'manifest.webmanifest', 'style.css', 'app.js', 'book.js', 'embed.js']);
 
 // ---------- storage ----------
 const DB_FILE = path.join(DATA_DIR, 'db.json');
@@ -94,6 +94,50 @@ async function googleBusy(u, from, to) {
     const busy = Object.values(j.calendars || {}).flatMap(x => (x.busy || []).map(b => [Date.parse(b.start), Date.parse(b.end)]));
     gBusyCache.set(u.name, { at: Date.now(), from: lo, to: hi, busy }); return busy;
   } catch (e) { console.error('google busy', u.name, e.message); return c ? c.busy : []; } }
+// Zoom and Microsoft Teams: the host connects their account once; every booking gets its own meeting link.
+const VIDEO = {
+  zoom: { name: 'Zoom', id: process.env.ZOOM_CLIENT_ID || '', secret: process.env.ZOOM_CLIENT_SECRET || '', auth: process.env.ZOOM_AUTH_URL || 'https://zoom.us/oauth/authorize', token: process.env.ZOOM_TOKEN_URL || 'https://zoom.us/oauth/token', api: process.env.ZOOM_API || 'https://api.zoom.us/v2/', scope: '' },
+  teams: { name: 'Microsoft Teams', id: process.env.MS_CLIENT_ID || '', secret: process.env.MS_CLIENT_SECRET || '', auth: process.env.MS_AUTH_URL || 'https://login.microsoftonline.com/common/oauth2/v2.0/authorize', token: process.env.MS_TOKEN_URL || 'https://login.microsoftonline.com/common/oauth2/v2.0/token', api: process.env.MS_API || 'https://graph.microsoft.com/v1.0/', scope: 'offline_access User.Read OnlineMeetings.ReadWrite' } };
+async function vTokenCall(pv, form) { const P = VIDEO[pv], zoom = pv === 'zoom';
+  const r = await fetch(P.token, { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded', ...(zoom ? { Authorization: 'Basic ' + Buffer.from(P.id + ':' + P.secret).toString('base64') } : {}) },
+    body: new URLSearchParams(zoom ? form : { ...form, client_id: P.id, client_secret: P.secret, scope: P.scope }), signal: AbortSignal.timeout(10000) });
+  return r.json().catch(() => ({})); }
+async function vToken(u, pv) { const c = (u.video || {})[pv]; if (!c || !c.refresh) return null; if (c.access && c.exp > Date.now() + 60e3) return c.access;
+  const j = await vTokenCall(pv, { grant_type: 'refresh_token', refresh_token: c.refresh }); if (!j.access_token) { c.error = `${VIDEO[pv].name} access was removed. Connect it again.`; c.access = ''; save(); return null; }
+  c.access = j.access_token; c.exp = Date.now() + (j.expires_in || 3600) * 1000; if (j.refresh_token) c.refresh = j.refresh_token; c.error = ''; save(); return c.access; }
+async function vApi(u, pv, method, path, data, tok) { const t = tok || await vToken(u, pv); if (!t) throw new Error('not connected');
+  const r = await fetch(VIDEO[pv].api + path, { method, headers: { Authorization: 'Bearer ' + t, 'Content-Type': 'application/json' }, body: data ? JSON.stringify(data) : undefined, signal: AbortSignal.timeout(10000) });
+  if (method === 'DELETE') return null; const j = await r.json().catch(() => ({})); if (!r.ok) throw new Error(j.message || (j.error && j.error.message) || 'HTTP ' + r.status); return j; }
+const videoOn = (u, pv) => !!(VIDEO[pv] && VIDEO[pv].id && u && u.video && u.video[pv] && u.video[pv].refresh);
+async function videoAdd(b) { const ev = db.events[b.event], u = db.users[b.owner]; if (!ev || !u || b.video) return; const L = ev.location || {}, pv = L.type;
+  if (!VIDEO[pv] || L.value || !videoOn(u, pv)) return;
+  try { const topic = `${ev.title} with ${b.invitee.name}`.slice(0, 190);
+    if (pv === 'zoom') { const j = await vApi(u, 'zoom', 'POST', 'users/me/meetings', { topic, type: 2, start_time: new Date(b.start).toISOString().replace(/\.\d{3}Z$/, 'Z'), duration: Math.round((b.end - b.start) / MIN), timezone: 'UTC', settings: { join_before_host: true, waiting_room: false } });
+      b.video = { provider: 'zoom', url: j.join_url, id: String(j.id) }; }
+    else { const j = await vApi(u, 'teams', 'POST', 'me/onlineMeetings', { subject: topic, startDateTime: new Date(b.start).toISOString(), endDateTime: new Date(b.end).toISOString() }); b.video = { provider: 'teams', url: j.joinWebUrl, id: j.id }; }
+    save(); } catch (e) { console.error('video add', pv, b.id, e.message); } }
+async function videoRemove(b) { const u = b.video && db.users[b.owner]; if (!u) return;
+  try { await vApi(u, b.video.provider, 'DELETE', b.video.provider === 'zoom' ? 'meetings/' + encodeURIComponent(b.video.id) : 'me/onlineMeetings/' + encodeURIComponent(b.video.id)); } catch (e) { console.error('video remove', b.id, e.message); } }
+// Meeting packages (like Calendly's): sell a bundle of sessions of one event type; the buyer books them one by one.
+db.packages = db.packages || {}; db.pkgBuys = db.pkgBuys || {};
+function creditBack(bk) { if (!bk.credit || bk.creditBack) return; const pb = db.pkgBuys[bk.credit]; if (pb) { pb.left = Math.min(pb.sessions, pb.left + 1); bk.creditBack = true; } }
+const pkgUrl = (req, pk) => base(req) + '/pkg/' + pk.id;
+function pkgOut(pk, req) { const ev = db.events[pk.event] || {}, buys = Object.values(db.pkgBuys).filter(x => x.pkg === pk.id && x.status === 'paid');
+  return { id: pk.id, title: pk.title, description: pk.description || '', event: pk.event, eventTitle: ev.title || '(deleted event)', sessions: pk.sessions, price: pk.price, currency: pk.currency, days: pk.days, active: pk.active !== false, sold: buys.length, used: buys.reduce((a, x) => a + x.sessions - x.left, 0), url: pkgUrl(req, pk) }; }
+function buyOut(pb, req) { const pk = db.packages[pb.pkg] || {}, ev = db.events[pk.event] || {}, u = db.users[pk.owner] || {};
+  return { id: pb.id, name: pb.name, email: pb.email, status: pb.status, sessions: pb.sessions, left: pb.left, expires: pb.expires || null, created: pb.created,
+    package: { id: pk.id, title: pk.title, event: ev.title || '', duration: ev.duration || 0, host: u.display || u.name || '' },
+    useUrl: ev.slug ? `${base(req)}/${pk.owner}/${ev.slug}?pass=${pb.id}&pt=${pb.token}` : '', page: `${base(req)}/pkg/${pk.id}?b=${pb.id}&t=${pb.token}`,
+    bookings: (pb.bookings || []).map(id => db.bookings[id]).filter(Boolean).map(x => ({ start: x.start, status: x.status, manage: x.manage })) }; }
+function cleanPkg(b, me) { const ev = db.events[b.event]; if (!ev || ev.owner !== me.name || (ev.kind && ev.kind !== 'solo')) return { error: 'Pick one of your own event types.' };
+  const title = clean(b.title, 100); if (!title) return { error: 'Give the package a name.' };
+  const sessions = Math.round(+b.sessions); if (!(sessions >= 1 && sessions <= 50)) return { error: 'A package has 1 to 50 sessions.' };
+  const price = Math.round((+b.price || 0) * 100) / 100; if (price < 0 || price > 100000) return { error: 'That price does not look right.' };
+  if (price > 0 && planOf(me) === 'free') return { error: 'Selling paid packages is part of the Standard plan.', code: 402 };
+  if (price > 0 && !me.stripeKey) return { error: 'Connect Stripe first (Calendar & integrations → Take payments).' };
+  const days = Math.round(+b.days || 0); if (days && (days < 7 || days > 730)) return { error: 'Packages last 7 to 730 days, or 0 for no end date.' };
+  return { v: { title, description: clean(b.description, 1000), event: ev.id, sessions, price, currency: CUR.includes(String(b.currency || '').toLowerCase()) ? String(b.currency).toLowerCase() : (ev.currency || 'usd'), days } }; }
+function sendPackage(pb, req) { const o = buyOut(pb, req); mail(pb.email, `Your package: ${o.package.title}`, card(`You have ${o.left} session${o.left === 1 ? '' : 's'} to book`, [['Package', o.package.title], ['Meeting', `${o.package.event} with ${o.package.host}`], ['Sessions', `${o.left} of ${o.sessions}`], ...(o.expires ? [['Use by', new Date(o.expires).toUTCString().slice(0, 16)]] : [])], ['Book a session', o.useUrl])); }
 async function gcalAdd(b) { // the meeting goes into the host's Google Calendar; a Meet link is made when the event uses Google Meet
   const ev = db.events[b.event], u = db.users[b.owner]; if (!GOOGLE_ID || !ev || !u || !u.google || !u.google.refresh || b.gEvent) return;
   const meet = (ev.location || {}).type === 'meet' && !(ev.location || {}).value;
@@ -160,7 +204,7 @@ async function slots(ev, from, to, exclude, hostName) {
 const base = req => PUBLIC_URL || (req ? `${(req.headers['x-forwarded-proto'] || 'http').split(',')[0]}://${req.headers['x-forwarded-host'] || req.headers.host}` : '');
 const icsEsc = s => String(s || '').replace(/[\\;,]/g, c => '\\' + c).replace(/\n/g, '\\n');
 const icsDate = t => new Date(t).toISOString().replace(/[-:]/g, '').replace(/\.\d{3}/, '');
-function locText(ev, b) { const l = ev.location || {}; if (b && b.meet) return 'Google Meet: ' + b.meet; return l.type === 'phone' ? (l.value ? 'Phone: ' + l.value : 'Phone call: ' + ((b && b.invitee.phone) || 'the host will call you')) : l.type === 'ask' ? (b && b.invitee.location) || '' : l.value || ({ zoom: 'Zoom (link to follow)', meet: 'Google Meet (the host will send the link)', inperson: 'In person' }[l.type] || ''); }
+function locText(ev, b) { const l = ev.location || {}; if (b && b.video && b.video.url) return (b.video.provider === 'zoom' ? 'Zoom: ' : 'Microsoft Teams: ') + b.video.url; if (b && b.meet) return 'Google Meet: ' + b.meet; return l.type === 'phone' ? (l.value ? 'Phone: ' + l.value : 'Phone call: ' + ((b && b.invitee.phone) || 'the host will call you')) : l.type === 'ask' ? (b && b.invitee.location) || '' : l.value || ({ zoom: 'Zoom (link to follow)', teams: 'Microsoft Teams (link to follow)', meet: 'Google Meet (the host will send the link)', inperson: 'In person' }[l.type] || ''); }
 function ics(bs, method = 'REQUEST', name = 'Slotly') {
   return ['BEGIN:VCALENDAR', 'VERSION:2.0', 'PRODID:-//Slotly//EN', 'CALSCALE:GREGORIAN', 'METHOD:' + method, 'X-WR-CALNAME:' + icsEsc(name), ...bs.flatMap(b => { const ev = db.events[b.event] || {}, h = db.users[b.owner] || {};
     return ['BEGIN:VEVENT', 'UID:' + b.id + '@slotly', 'DTSTAMP:' + icsDate(b.created || Date.now()), 'DTSTART:' + icsDate(b.start), 'DTEND:' + icsDate(b.end), 'SUMMARY:' + icsEsc(`${ev.title || 'Meeting'}: ${h.display || h.name} & ${b.invitee.name}`),
@@ -200,8 +244,8 @@ async function postHook(h, body) {
 }
 function fireHooks(b, type) { const owners = [b.owner, ...(b.cohosts || [])]; for (const n of owners) for (const h of (db.users[n] && db.users[n].hooks) || []) if (h.events.includes(type)) postHook(h, hookBody(b, type)); }
 const hookOut = h => ({ id: h.id, url: h.url, events: h.events, secret: h.secret, last: h.last || null });
-function notifyBooked(b, req, kind = 'new') { const old = b.rescheduledFrom && db.bookings[b.rescheduledFrom]; if (old) gcalRemove(old); fireHooks(b, 'invitee.created');
-  gcalAdd(b).finally(() => sendBooked(b, req, kind)); }
+function notifyBooked(b, req, kind = 'new') { const old = b.rescheduledFrom && db.bookings[b.rescheduledFrom]; if (old) { gcalRemove(old); videoRemove(old); }
+  videoAdd(b).then(() => { fireHooks(b, 'invitee.created'); return gcalAdd(b); }).finally(() => sendBooked(b, req, kind)); }
 function sendBooked(b, req, kind) {
   const ev = db.events[b.event], u = db.users[b.owner]; if (!ev || !u) return; const inv = ics([b], 'REQUEST', ev.title);
   const rows = tz => [['What', ev.title], ['When', fmtWhen(b.start, tz)], ['Who', `${u.display || u.name} and ${b.invitee.name}`], ['Where', locText(ev, b) || '—'], ...(b.invitee.guests && b.invitee.guests.length ? [['Guests', b.invitee.guests.join(', ')]] : []), ...(b.invitee.notes ? [['Notes', b.invitee.notes]] : [])];
@@ -209,7 +253,7 @@ function sendBooked(b, req, kind) {
   mail(b.invitee.email, `${kind === 'rescheduled' ? 'Updated' : 'Confirmed'}: ${ev.title} with ${u.display || u.name}`, card(kind === 'rescheduled' ? 'Your meeting has a new time' : 'You are scheduled', rows(b.invitee.tz || u.tz), ['Reschedule or cancel', b.manage]), inv);
   if (u.email && u.notify !== false) mail(u.email, `${kind === 'rescheduled' ? 'Rescheduled' : 'New event'}: ${b.invitee.name} — ${ev.title}`, card(kind === 'rescheduled' ? 'A meeting was rescheduled' : 'New meeting booked', [...rows(u.tz), ['Email', b.invitee.email], ...Object.entries(b.invitee.answers || {}).map(([k, v]) => [k, v])], ['Open Slotly', base(req) + '/app']), inv);
 }
-function notifyCancelled(b, by, req) { gcalRemove(b); fireHooks(b, 'invitee.canceled');
+function notifyCancelled(b, by, req) { gcalRemove(b); videoRemove(b); fireHooks(b, 'invitee.canceled');
   const ev = db.events[b.event] || {}, u = db.users[b.owner] || {}, inv = ics([b], 'CANCEL', ev.title);
   const rows = tz => [['What', ev.title], ['When', fmtWhen(b.start, tz)], ['Cancelled by', by === 'host' ? (u.display || u.name) : b.invitee.name], ...(b.reason ? [['Reason', b.reason]] : [])];
   for (const g of b.invitee.guests || []) mail(g, `Cancelled: ${ev.title} with ${u.display || u.name}`, card('This meeting was cancelled', rows(b.invitee.tz || u.tz)), inv);
@@ -263,6 +307,7 @@ const rate = new Map(); const limited = (key, max, ms) => { const a = (rate.get(
 const meOut = u => ({ name: u.name, display: u.display || u.name, email: u.email || '', tz: u.tz || 'UTC', welcome: u.welcome || '', color: u.color || '#0b6e4f', avatar: u.avatar || '', ics: u.ics || '', icsError: u.icsError || null, notify: u.notify !== false,
   feed: u.feed, plan: planOf(u), planUntil: planOf(u) === 'free' ? null : u.planUntil, canManage: !!(STRIPE && u.customer), email_on: !!RESEND,
   google: { ready: !!GOOGLE_ID, connected: !!(u.google && u.google.refresh), email: (u.google && u.google.email) || '', error: (u.google && u.google.error) || '' },
+  video: Object.fromEntries(Object.keys(VIDEO).map(k => [k, { ready: !!VIDEO[k].id, connected: videoOn(u, k), email: ((u.video || {})[k] || {}).email || '', error: ((u.video || {})[k] || {}).error || '' }])),
   pay: { connected: !!u.stripeKey, test: /_test_/.test(u.stripeKey || ''), account: u.stripeAccount || '' } });
 const evOut = e => ({ id: e.id, slug: e.slug, title: e.title, duration: e.duration, description: e.description || '', color: e.color, location: e.location || { type: 'meet' }, schedule: e.schedule, bufBefore: e.bufBefore || 0, bufAfter: e.bufAfter || 0,
   notice: e.notice ?? 240, maxPerDay: e.maxPerDay || 0, window: e.window || 60, increment: e.increment || 0, questions: e.questions || [], seats: e.seats || 1, active: e.active !== false, secret: !!e.secret, reminders: e.reminders !== false, guests: e.guests !== false, created: e.created, kind: e.kind || 'solo', hosts: e.hosts || [], redirect: e.redirect || '', price: e.price || 0, currency: e.currency || 'usd' });
@@ -274,7 +319,7 @@ function sanitizeEvent(b, e, owner) {
   const durs = Math.round(+b.duration); if (!(durs >= 5 && durs <= 720)) throw new Error('Duration: 5–720 minutes.');
   const title = clean(b.title, 80); if (!title) throw new Error('Give your event a name.');
   let slug = slugify(b.slug || title); const taken = s => Object.values(db.events).some(x => x.owner === owner && x.slug === s && x.id !== (e && e.id)); if (taken(slug)) { let i = 2; while (taken(slug + '-' + i)) i++; slug = slug + '-' + i; }
-  const L = b.location || {}, loc = { type: ['zoom', 'meet', 'phone', 'inperson', 'custom', 'ask'].includes(L.type) ? L.type : 'meet', value: clean(L.value, 300) };
+  const L = b.location || {}, loc = { type: ['zoom', 'teams', 'meet', 'phone', 'inperson', 'custom', 'ask'].includes(L.type) ? L.type : 'meet', value: clean(L.value, 300) };
   const qs = (Array.isArray(b.questions) ? b.questions : []).slice(0, 10).map(q => ({ id: clean(q.id, 12) || id(4), label: clean(q.label, 120), type: ['text', 'textarea', 'phone'].includes(q.type) ? q.type : 'text', required: !!q.required })).filter(q => q.label);
   const n = (v, lo, hi, d) => { v = Math.round(+v); return isFinite(v) ? Math.max(lo, Math.min(hi, v)) : d; };
   const sch = db.schedules[b.schedule] && db.schedules[b.schedule].owner === owner ? b.schedule : (Object.values(db.schedules).find(s => s.owner === owner) || {}).id;
@@ -292,9 +337,18 @@ function sanitizeSchedule(b) {
 
 const ASSET_V = Date.now().toString(36);
 const server = http.createServer(async (req, res) => {
-  const url = new URL(req.url, 'http://x'), p = url.pathname;
+  const url = new URL(req.url, 'http://x'), p = url.pathname; let m0;
   res.setHeader('X-Content-Type-Options', 'nosniff'); res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
   try {
+    if ((m0 = p.match(/^\/video\/(zoom|teams)\/callback$/)) && req.method === 'GET') { const pv = m0[1], P = VIDEO[pv];
+      const st = (db.vstates || {})[url.searchParams.get('state') || ''], back = msg => { res.writeHead(302, { Location: '/app/integrations?video=' + msg + '&p=' + pv }); res.end(); };
+      if (!st || st.pv !== pv || Date.now() - st.at > 15 * MIN || !db.users[st.user]) return back('expired'); delete db.vstates[url.searchParams.get('state')];
+      if (!url.searchParams.get('code')) { save(); return back('cancelled'); }
+      const j = await vTokenCall(pv, { grant_type: 'authorization_code', code: url.searchParams.get('code'), redirect_uri: base(req) + '/video/' + pv + '/callback' });
+      if (!j.access_token) { console.error('video token', pv, j.error || j.reason); save(); return back('failed'); }
+      const u = db.users[st.user]; let email = ''; try { const me2 = await vApi(u, pv, 'GET', pv === 'zoom' ? 'users/me' : 'me', null, j.access_token); email = me2.email || me2.mail || me2.userPrincipalName || ''; } catch (_) {}
+      u.video = u.video || {}; u.video[pv] = { refresh: j.refresh_token || '', access: j.access_token, exp: Date.now() + (j.expires_in || 3600) * 1000, email, error: j.refresh_token ? '' : `${P.name} did not give lasting access. Connect again.` };
+      save(); return back(j.refresh_token ? 'ok' : 'failed'); }
     if (p === '/google/callback' && req.method === 'GET') { // Google sends the host back here after they allow calendar access
       const st = (db.gstates || {})[url.searchParams.get('state') || ''], back = msg => { res.writeHead(302, { Location: '/app/integrations?google=' + msg }); res.end(); };
       if (!st || Date.now() - st.at > 15 * MIN || !db.users[st.user]) return back('expired'); delete db.gstates[url.searchParams.get('state')];
@@ -337,7 +391,10 @@ const server = http.createServer(async (req, res) => {
         const bk = { id: id(8), token: id(12), event: ev.id, owner: host, ...(ev.kind === 'collective' ? { cohosts: teamHosts(ev).filter(n => n !== u.name) } : {}), ...(b.form ? { form: clean(b.form, 20) } : {}), start, end: start + ev.duration * MIN, status: 'confirmed', created: Date.now(), invitee: { name, email, tz, notes: clean(b.notes, 1000), phone: clean(b.phone, 40), location: clean(b.location, 200), answers, ...(guests.length ? { guests } : {}) } };
         bk.manage = base(req) + '/booking/' + bk.id + '?t=' + bk.token;
         const hu = db.users[ev.owner];
-        if (ev.price > 0 && !old) { // paid event: hold the time for 20 minutes while the invitee pays the host on Stripe
+        let pass = null; if (b.pass && !old) { pass = (db.pkgBuys || {})[clean(b.pass, 20)]; const pk = pass && db.packages[pass.pkg];
+          if (!pass || pass.token !== b.passToken || pass.status !== 'paid' || !pk || pk.event !== ev.id) return send(res, 403, { error: 'This package link is not valid for this event.' });
+          if (pass.expires && pass.expires < Date.now()) return send(res, 410, { error: 'This package has expired.' }); if (pass.left <= 0) return send(res, 410, { error: 'You have used all the sessions in this package.' }); }
+        if (ev.price > 0 && !old && !pass) { // paid event: hold the time for 20 minutes while the invitee pays the host on Stripe
           if (!hu || !hu.stripeKey || planOf(hu) === 'free') return send(res, 409, { error: 'This host cannot take payments right now. Please contact them.' });
           bk.status = 'pending'; bk.holdUntil = Date.now() + 20 * MIN; db.bookings[bk.id] = bk; save();
           try { const cs = await hostStripe(hu, 'checkout/sessions', { mode: 'payment', customer_email: email, 'metadata[booking]': bk.id, 'payment_intent_data[metadata][booking]': bk.id, success_url: bk.manage + '&paid={CHECKOUT_SESSION_ID}', cancel_url: base(req) + '/' + u.name + '/' + ev.slug, expires_at: String(Math.floor(Date.now() / 1000) + 31 * 60),
@@ -345,10 +402,12 @@ const server = http.createServer(async (req, res) => {
             bk.checkout = cs.id; if (once) { once.used = Date.now(); once.booking = bk.id; bk.once = true; } save(); return send(res, 200, { pay: cs.url, booking: { id: bk.id } }); }
           catch (e) { delete db.bookings[bk.id]; save(); return send(res, 502, { error: 'Payment could not start: ' + e.message }); } }
         if (old && old.paid) { bk.paid = old.paid; delete old.paid; } // a paid meeting keeps its payment when moved
+        if (old && old.credit) { bk.credit = old.credit; delete old.credit; } // and a package session stays a package session
+        if (pass) { pass.left--; bk.credit = pass.id; (pass.bookings = pass.bookings || []).push(bk.id); }
         db.bookings[bk.id] = bk; if (once) { once.used = Date.now(); once.booking = bk.id; bk.once = true; }
         if (old && !guests.length && old.invitee.guests) bk.invitee.guests = old.invitee.guests;
         if (old) { old.status = 'cancelled'; old.reason = 'Rescheduled'; old.rescheduledTo = bk.id; bk.rescheduledFrom = old.id; bk.seq = (old.seq || 0) + 1; }
-        save(); notifyBooked(bk, req, old ? 'rescheduled' : 'new'); if (!old) flowsFor(bk, 'booked').forEach(w => runWorkflow(w, bk));
+        save(); await videoAdd(bk); notifyBooked(bk, req, old ? 'rescheduled' : 'new'); if (!old) flowsFor(bk, 'booked').forEach(w => runWorkflow(w, bk));
         return send(res, 200, { booking: { ...bOut(bk), manage: bk.manage, token: bk.token }, emailed: !!RESEND });
       }
       if ((m = M('POST', /^\/api\/booking\/([\w-]+)\/paid$/))) { const bk = db.bookings[m[1]]; if (!bk || bk.token !== b.token) return send(res, 404, { error: 'Booking not found.' });
@@ -358,12 +417,12 @@ const server = http.createServer(async (req, res) => {
           bk.paid = { amount: cs.amount_total / 100, currency: cs.currency, pi: cs.payment_intent, at: Date.now() };
           if (bk.status !== 'pending' && bk.status !== 'expired') return send(res, 200, { booking: bOut(bk) });
           if (bk.status === 'expired') { const free = await slotsAll(ev, bk.start - 1, bk.start + 1, bk.id); if (!free.includes(bk.start)) { bk.status = 'cancelled'; bk.reason = 'The time was taken while paying. Your payment was refunded.'; save(); await refundBooking(bk); return send(res, 409, { error: bk.reason }); } }
-          bk.status = 'confirmed'; delete bk.holdUntil; save(); notifyBooked(bk, req, 'new'); flowsFor(bk, 'booked').forEach(w => runWorkflow(w, bk)); return send(res, 200, { booking: bOut(bk), emailed: !!RESEND }); }
+          bk.status = 'confirmed'; delete bk.holdUntil; save(); await videoAdd(bk); notifyBooked(bk, req, 'new'); flowsFor(bk, 'booked').forEach(w => runWorkflow(w, bk)); return send(res, 200, { booking: bOut(bk), emailed: !!RESEND }); }
         catch (e) { return send(res, 502, { error: e.message }); } }
       if ((m = M('GET', /^\/api\/booking\/([\w-]+)$/))) { const bk = db.bookings[m[1]]; if (!bk || bk.token !== url.searchParams.get('t')) return send(res, 404, { error: 'Booking not found.' }); const ev = db.events[bk.event] || {}, u = db.users[bk.owner] || {};
         return send(res, 200, { booking: { ...bOut(bk), invitee: { name: bk.invitee.name, email: bk.invitee.email, tz: bk.invitee.tz } }, event: { title: ev.title, slug: ev.slug, duration: ev.duration, color: ev.color }, host: { name: u.name, display: u.display || u.name }, rescheduledTo: bk.rescheduledTo || null }); }
       if ((m = M('POST', /^\/api\/booking\/([\w-]+)\/cancel$/))) { const bk = db.bookings[m[1]]; if (!bk || bk.token !== b.token) return send(res, 404, { error: 'Booking not found.' }); if (bk.status !== 'confirmed') return send(res, 400, { error: 'This booking is already cancelled.' });
-        bk.status = 'cancelled'; bk.reason = clean(b.reason, 500); bk.cancelledBy = 'invitee'; bk.seq = (bk.seq || 0) + 1; save(); if (bk.paid && (bk.start - Date.now() > 24 * 36e5)) await refundBooking(bk); notifyCancelled(bk, 'invitee', req); flowsFor(bk, 'cancelled').forEach(w => runWorkflow(w, bk)); return send(res, 200, { ok: true }); }
+        bk.status = 'cancelled'; bk.reason = clean(b.reason, 500); bk.cancelledBy = 'invitee'; bk.seq = (bk.seq || 0) + 1; if (bk.start - Date.now() > 24 * 36e5) creditBack(bk); save(); if (bk.paid && (bk.start - Date.now() > 24 * 36e5)) await refundBooking(bk); notifyCancelled(bk, 'invitee', req); flowsFor(bk, 'cancelled').forEach(w => runWorkflow(w, bk)); return send(res, 200, { ok: true }); }
 
       // ----- routing forms (public) -----
       // ---------- Meeting polls (like Calendly): the host offers a few times, people vote, the host books the winner ----------
@@ -415,7 +474,38 @@ const server = http.createServer(async (req, res) => {
         } else if (!db.users[name] || !checkPw(pw, db.users[name].pw)) return send(res, 401, { error: 'Wrong link name or password. Forgot it? Use "Forgot password" below.' });
         const t = id(24); db.sessions[t] = name; save(); return send(res, 200, { token: t, me: meOut(db.users[name]) });
       }
+      if ((m = M('GET', /^\/api\/pkg\/([\w-]+)$/))) { const pk = db.packages[m[1]], ev = pk && db.events[pk.event], u = pk && db.users[pk.owner]; if (!pk || pk.active === false || !ev || !u) return send(res, 404, { error: 'This package is not available.' });
+        return send(res, 200, { package: { id: pk.id, title: pk.title, description: pk.description || '', sessions: pk.sessions, price: pk.price, currency: pk.currency, days: pk.days, event: { title: ev.title, duration: ev.duration, slug: ev.slug, location: locText(ev) } }, host: { name: u.name, display: u.display || u.name, color: u.color || '#0b6e4f' } }); }
+      if ((m = M('POST', /^\/api\/pkg\/([\w-]+)\/buy$/))) { if (limited('pkg:' + ip, 20, 36e5)) return send(res, 429, { error: 'Too many tries. Try again later.' });
+        const pk = db.packages[m[1]], ev = pk && db.events[pk.event], u = pk && db.users[pk.owner]; if (!pk || pk.active === false || !ev || !u) return send(res, 404, { error: 'This package is not available.' });
+        const name = clean(b.name, 80), email = clean(b.email, 120).toLowerCase(); if (!name) return send(res, 400, { error: 'Please enter your name.' }); if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return send(res, 400, { error: 'Please enter a valid email.' });
+        const pb = { id: id(10), token: id(16), pkg: pk.id, owner: pk.owner, name, email, sessions: pk.sessions, left: pk.sessions, created: Date.now(), status: 'pending', bookings: [] }; db.pkgBuys[pb.id] = pb;
+        if (!(pk.price > 0)) { pb.status = 'paid'; if (pk.days) pb.expires = Date.now() + pk.days * DAY; save(); sendPackage(pb, req); return send(res, 200, { buy: buyOut(pb, req), token: pb.token }); }
+        if (!u.stripeKey || planOf(u) === 'free') { delete db.pkgBuys[pb.id]; return send(res, 409, { error: 'This host cannot take payments right now. Please contact them.' }); }
+        try { const cs = await hostStripe(u, 'checkout/sessions', { mode: 'payment', customer_email: email, 'metadata[pkgbuy]': pb.id, 'payment_intent_data[metadata][pkgbuy]': pb.id, success_url: `${base(req)}/pkg/${pk.id}?b=${pb.id}&t=${pb.token}&paid={CHECKOUT_SESSION_ID}`, cancel_url: pkgUrl(req, pk),
+            'line_items[0][quantity]': '1', 'line_items[0][price_data][currency]': pk.currency, 'line_items[0][price_data][unit_amount]': String(Math.round(pk.price * 100)), 'line_items[0][price_data][product_data][name]': `${pk.title} (${pk.sessions} × ${ev.title})`.slice(0, 200) });
+          pb.checkout = cs.id; save(); return send(res, 200, { pay: cs.url }); }
+        catch (e) { delete db.pkgBuys[pb.id]; save(); return send(res, 502, { error: 'Payment could not start: ' + e.message }); } }
+      if ((m = M('POST', /^\/api\/pkgbuy\/([\w-]+)\/paid$/))) { const pb = db.pkgBuys[m[1]]; if (!pb || pb.token !== b.token) return send(res, 404, { error: 'Purchase not found.' });
+        if (pb.status === 'paid') return send(res, 200, { buy: buyOut(pb, req) }); const u = db.users[pb.owner], pk = db.packages[pb.pkg]; if (!u || !u.stripeKey || !pb.checkout || !pk) return send(res, 400, { error: 'No payment to check.' });
+        try { const cs = await hostStripe(u, 'checkout/sessions/' + encodeURIComponent(pb.checkout)); if (cs.payment_status !== 'paid' || (cs.metadata || {}).pkgbuy !== pb.id) return send(res, 402, { error: 'The payment has not gone through yet.' });
+          pb.status = 'paid'; pb.paid = { amount: cs.amount_total / 100, currency: cs.currency, pi: cs.payment_intent, at: Date.now() }; if (pk.days) pb.expires = Date.now() + pk.days * DAY; save(); sendPackage(pb, req); return send(res, 200, { buy: buyOut(pb, req) }); }
+        catch (e) { return send(res, 502, { error: 'Could not check the payment: ' + e.message }); } }
+      if ((m = M('GET', /^\/api\/pkgbuy\/([\w-]+)$/))) { const pb = db.pkgBuys[m[1]]; if (!pb || pb.token !== url.searchParams.get('t')) return send(res, 404, { error: 'Purchase not found.' }); return send(res, 200, { buy: buyOut(pb, req) }); }
       if (!me) return send(res, 401, { error: 'Please log in.' });
+      if (M('GET', '/api/packages')) return send(res, 200, { packages: Object.values(db.packages).filter(x => x.owner === me.name).sort((a, b) => b.created - a.created).map(x => pkgOut(x, req)) });
+      if (M('POST', '/api/packages')) { if (Object.values(db.packages).filter(x => x.owner === me.name).length >= 50) return send(res, 400, { error: 'You can have up to 50 packages.' });
+        const r = cleanPkg(b, me); if (r.error) return send(res, r.code || 400, { error: r.error }); const pk = { id: id(8), owner: me.name, created: Date.now(), active: true, ...r.v }; db.packages[pk.id] = pk; save(); return send(res, 200, { package: pkgOut(pk, req) }); }
+      if ((m = M('PUT', /^\/api\/packages\/([\w-]+)$/))) { const pk = db.packages[m[1]]; if (!pk || pk.owner !== me.name) return send(res, 404, { error: 'Package not found.' });
+        const r = cleanPkg({ ...pk, ...b }, me); if (r.error) return send(res, r.code || 400, { error: r.error }); Object.assign(pk, r.v); if (b.active !== undefined) pk.active = !!b.active; save(); return send(res, 200, { package: pkgOut(pk, req) }); }
+      if ((m = M('DELETE', /^\/api\/packages\/([\w-]+)$/))) { const pk = db.packages[m[1]]; if (!pk || pk.owner !== me.name) return send(res, 404, { error: 'Package not found.' });
+        if (Object.values(db.pkgBuys).some(x => x.pkg === pk.id && x.status === 'paid')) { pk.active = false; save(); return send(res, 200, { archived: true }); } delete db.packages[pk.id]; save(); return send(res, 200, { ok: true }); }
+      if ((m = M('GET', /^\/api\/packages\/([\w-]+)\/buyers$/))) { const pk = db.packages[m[1]]; if (!pk || pk.owner !== me.name) return send(res, 404, { error: 'Package not found.' });
+        return send(res, 200, { buyers: Object.values(db.pkgBuys).filter(x => x.pkg === pk.id && x.status === 'paid').sort((a, b) => b.created - a.created).map(x => buyOut(x, req)) }); }
+      if ((m = M('POST', /^\/api\/video\/(zoom|teams)\/connect$/))) { const pv = m[1], P = VIDEO[pv]; if (!P.id) return send(res, 400, { error: `${P.name} is not set up on this server yet.` });
+        const s = id(18); db.vstates = db.vstates || {}; for (const [k, v] of Object.entries(db.vstates)) if (Date.now() - v.at > 15 * MIN) delete db.vstates[k]; db.vstates[s] = { user: me.name, pv, at: Date.now() }; save();
+        return send(res, 200, { url: P.auth + '?' + new URLSearchParams({ response_type: 'code', client_id: P.id, redirect_uri: base(req) + '/video/' + pv + '/callback', state: s, ...(P.scope ? { scope: P.scope, response_mode: 'query', prompt: 'select_account' } : {}) }) }); }
+      if ((m = M('POST', /^\/api\/video\/(zoom|teams)\/disconnect$/))) { if (me.video) delete me.video[m[1]]; save(); return send(res, 200, meOut(me)); }
       if (M('POST', '/api/google/connect')) { if (!GOOGLE_ID) return send(res, 400, { error: 'Google Calendar is not set up on this server yet.' });
         const s = id(18); db.gstates = db.gstates || {}; for (const [k, v] of Object.entries(db.gstates)) if (Date.now() - v.at > 15 * MIN) delete db.gstates[k]; db.gstates[s] = { user: me.name, at: Date.now() }; save();
         return send(res, 200, { url: G_AUTH + '?' + new URLSearchParams({ client_id: GOOGLE_ID, redirect_uri: base(req) + '/google/callback', response_type: 'code', scope: GSCOPE, access_type: 'offline', prompt: 'consent', include_granted_scopes: 'true', state: s, ...(me.email ? { login_hint: me.email } : {}) }) }); }
@@ -478,7 +568,7 @@ const server = http.createServer(async (req, res) => {
       // ----- meetings -----
       if (M('GET', '/api/bookings')) return send(res, 200, { bookings: Object.values(db.bookings).filter(x => (x.owner === me.name || (x.cohosts || []).includes(me.name) || (db.events[x.event] || {}).owner === me.name) && x.status !== 'expired').sort((a, c) => a.start - c.start).map(x => bOut(x, true)) });
       if ((m = M('POST', /^\/api\/bookings\/([\w-]+)\/cancel$/))) { const bk = db.bookings[m[1]]; if (!bk || !(bk.owner === me.name || (db.events[bk.event] || {}).owner === me.name)) return send(res, 404, { error: 'Meeting not found' }); if (bk.status !== 'confirmed') return send(res, 400, { error: 'Already cancelled.' });
-        bk.status = 'cancelled'; bk.reason = clean(b.reason, 500); bk.cancelledBy = 'host'; bk.seq = (bk.seq || 0) + 1; save(); await refundBooking(bk); notifyCancelled(bk, 'host', req); flowsFor(bk, 'cancelled').forEach(w => runWorkflow(w, bk)); return send(res, 200, bOut(bk, true)); }
+        bk.status = 'cancelled'; bk.reason = clean(b.reason, 500); bk.cancelledBy = 'host'; bk.seq = (bk.seq || 0) + 1; creditBack(bk); save(); await refundBooking(bk); notifyCancelled(bk, 'host', req); flowsFor(bk, 'cancelled').forEach(w => runWorkflow(w, bk)); return send(res, 200, bOut(bk, true)); }
       if ((m = M('POST', /^\/api\/bookings\/([\w-]+)\/noshow$/))) { const bk = db.bookings[m[1]]; if (!bk || bk.owner !== me.name) return send(res, 404, { error: 'Meeting not found' }); bk.noShow = !bk.noShow; save(); if (bk.noShow) fireHooks(bk, 'invitee.no_show'); return send(res, 200, { noShow: bk.noShow }); }
 
       // ----- team (Teams plan): members host round robin and collective events -----

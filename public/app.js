@@ -29,7 +29,7 @@ const dayKey = (t, tz) => new Intl.DateTimeFormat('en-CA', { timeZone: tz, year:
 const fTime = (t, tz, h24) => new Intl.DateTimeFormat(h24 ? 'en-GB' : 'en-US', { timeZone: tz, hour: 'numeric', minute: '2-digit', hour12: !h24 }).format(new Date(t)).toLowerCase().replace(' ', '');
 const fDay = (t, tz, o = { weekday: 'long', month: 'long', day: 'numeric', year: 'numeric' }) => new Intl.DateTimeFormat('en-US', { timeZone: tz, ...o }).format(new Date(t));
 const minToT = m => `${String(Math.floor(m / 60)).padStart(2, '0')}:${String(m % 60).padStart(2, '0')}`, tToMin = s => { const [h, m] = s.split(':').map(Number); return h * 60 + m; };
-const LOC = { meet: ['🎥', 'Google Meet'], zoom: ['📹', 'Zoom'], phone: ['📞', 'Phone call'], inperson: ['📍', 'In person'], custom: ['🔗', 'Custom location'], ask: ['❔', 'Invitee chooses location'] };
+const LOC = { meet: ['🎥', 'Google Meet'], zoom: ['📹', 'Zoom'], teams: ['🟪', 'Microsoft Teams'], phone: ['📞', 'Phone call'], inperson: ['📍', 'In person'], custom: ['🔗', 'Custom location'], ask: ['❔', 'Invitee chooses location'] };
 const locShow = l => { const [i, n] = LOC[l.type] || LOC.custom; return `${i} ${esc(l.type === 'inperson' || l.type === 'custom' ? l.value || n : n)}`; };
 const durTxt = m => m < 60 ? m + ' min' : m % 60 ? `${Math.floor(m / 60)} h ${m % 60} min` : `${m / 60} h${m > 60 ? 'rs' : 'r'}`;
 
@@ -69,7 +69,7 @@ function authPage(isNew) {
 }
 
 // ---------- host app ----------
-const NAV = [['/app', '📅', 'Meetings'], ['/app/events', '🔗', 'Event types'], ['/app/availability', '🕘', 'Availability'], ['/app/contacts', '👤', 'Contacts'], ['/app/polls', '🗳️', 'Meeting polls'], ['/app/routing', '🧭', 'Routing forms'], ['/app/workflows', '⚡', 'Workflows'], ['/app/team', '👥', 'Team'], ['/app/analytics', '📊', 'Analytics'], ['/app/integrations', '🧩', 'Calendar & embed'], ['/app/settings', '⚙️', 'Settings'], ['/app/billing', '💳', 'Plan & billing']];
+const NAV = [['/app', '📅', 'Meetings'], ['/app/events', '🔗', 'Event types'], ['/app/packages', '📦', 'Packages'], ['/app/availability', '🕘', 'Availability'], ['/app/contacts', '👤', 'Contacts'], ['/app/polls', '🗳️', 'Meeting polls'], ['/app/routing', '🧭', 'Routing forms'], ['/app/workflows', '⚡', 'Workflows'], ['/app/team', '👥', 'Team'], ['/app/analytics', '📊', 'Analytics'], ['/app/integrations', '🧩', 'Calendar & embed'], ['/app/settings', '⚙️', 'Settings'], ['/app/billing', '💳', 'Plan & billing']];
 const myLink = () => location.origin + '/' + me.name;
 function shell(inner, active) {
   $('#root').innerHTML = `<div class="shell"><nav class="side" id="side" aria-label="Main"><a class="brand" href="/app" data-nav><img src="/icon.svg" width="28" height="28" alt="">Slotly</a>
@@ -139,9 +139,9 @@ async function eventEditor(eid) {
       <div><label class="lab">&nbsp;</label><label class="row"><input type="checkbox" id="esec" ${e.secret ? 'checked' : ''}> Secret: only people with the link can book (hidden on your page)</label><label class="row"><input type="checkbox" id="erem" ${e.reminders ? 'checked' : ''}> E-mail reminders 24 h and 1 h before</label><label class="row"><input type="checkbox" id="egst" ${e.guests !== false ? 'checked' : ''}> Invitees can add guests (up to 10)</label></div></div>
       <label class="lab" for="ered">After booking, send people to <span class="dim small">(optional)</span></label><input id="ered" type="url" placeholder="https://yoursite.com/thank-you" value="${esc(e.redirect || '')}"><p class="hint">Their name, email and meeting time are added to the link, so your page can greet them.</p></div>`, '/app/events');
   let color = e.color, qs = (e.questions || []).map(q => ({ ...q }));
-  const lochint = () => { const t = $('#eloc').value, v = $('#elocv'); v.style.display = ['meet', 'zoom', 'phone', 'inperson', 'custom'].includes(t) ? '' : 'none';
-    v.placeholder = { meet: 'Your Google Meet link (optional)', zoom: 'Your Zoom link (optional)', phone: 'Your number, or leave empty to call the invitee', inperson: 'Address', custom: 'Where?' }[t] || '';
-    $('#elochint').textContent = { meet: 'Paste your personal Meet link and it goes into the invite.', zoom: 'Paste your personal Zoom link and it goes into the invite.', phone: 'Empty: Slotly asks the invitee for their number.', ask: 'The invitee types where to meet.' }[t] || ''; };
+  const lochint = () => { const t = $('#eloc').value, v = $('#elocv'); v.style.display = ['meet', 'zoom', 'teams', 'phone', 'inperson', 'custom'].includes(t) ? '' : 'none'; const auto = (t === 'zoom' || t === 'teams') && me.video && me.video[t] && me.video[t].connected;
+    v.placeholder = { meet: 'Your Google Meet link (optional)', zoom: auto ? 'Leave empty for a new Zoom link per meeting' : 'Your Zoom link (optional)', teams: auto ? 'Leave empty for a new Teams link per meeting' : 'Your Teams meeting link (optional)', phone: 'Your number, or leave empty to call the invitee', inperson: 'Address', custom: 'Where?' }[t] || '';
+    $('#elochint').textContent = { meet: 'Paste your personal Meet link and it goes into the invite.', zoom: auto ? '✓ Zoom is connected: leave the box empty and every booking gets its own Zoom meeting.' : 'Paste your personal Zoom link, or connect Zoom under Calendar & integrations to make a new link for every booking.', teams: auto ? '✓ Teams is connected: leave the box empty and every booking gets its own Teams meeting.' : 'Paste your Teams link, or connect Microsoft Teams under Calendar & integrations to make a new link for every booking.', phone: 'Empty: Slotly asks the invitee for their number.', ask: 'The invitee types where to meet.' }[t] || ''; };
   $('#eloc').onchange = lochint; lochint();
   $('#edur').onchange = () => { $('#edurc').style.display = $('#edur').value === 'custom' ? '' : 'none'; if ($('#edur').value !== 'custom') $('#edurc').value = $('#edur').value; };
   $$('#ecol [data-c]').forEach(b => b.onclick = () => { color = b.dataset.c; $$('#ecol [data-c]').forEach(x => x.style.borderColor = x === b ? '#14161f' : '#fff'); });
@@ -188,9 +188,13 @@ async function availability() {
 async function integrations() {
   const { events } = await api('events'), pick = new URLSearchParams(location.search).get('ev') || (events[0] && events[0].slug) || '';
   const feed = location.origin + '/cal/' + me.feed + '.ics';
+  const VNAME = { zoom: 'Zoom', teams: 'Microsoft Teams' }, vq = new URLSearchParams(location.search);
+  const VCARD = (k, ic) => { const v = (me.video || {})[k] || {}; if (!v.ready && !v.connected) return '';
+    return `<div class="card"><h3>${ic} ${VNAME[k]}</h3>${v.connected ? `<p>✓ Connected${v.email ? ' as <b>' + esc(v.email) + '</b>' : ''}. Event types set to ${VNAME[k]} with no fixed link now get a new ${VNAME[k]} meeting for every booking, and it is removed if the booking is cancelled.</p>${v.error ? `<p class="hint" style="color:var(--red)">⚠ ${esc(v.error)}</p>` : ''}<button class="btn" data-vdis="${k}">Disconnect</button>`
+      : `<p class="hint">Connect your ${VNAME[k]} account and every booking gets its own meeting link, added to the invitation and the e-mails.</p><button class="btn go" data-vcon="${k}">Connect ${VNAME[k]}</button>`}<p class="hint" id="vmsg_${k}">${vq.get('p') === k ? ({ ok: '✓ Connected.', cancelled: 'You cancelled the sign-in.', expired: 'That sign-in took too long. Try again.', failed: 'Could not connect. Try again.' }[vq.get('video')] || '') : ''}</p></div>`; };
   const GCARD = () => `<div class="card"><h3>📆 Google Calendar</h3>${me.google.connected ? `<p>✓ Connected${me.google.email ? ' as <b>' + esc(me.google.email) + '</b>' : ''}. Slotly hides times you're busy, adds every booking to your calendar and makes a Google Meet link when the event uses Meet.</p><button class="btn" id="gdis">Disconnect</button>` : `<p class="hint">One click: Slotly checks your Google calendars for busy times, puts each booking into your calendar, and makes a Google Meet link for Meet events.</p>${me.google.error ? '<p class="hint" style="color:var(--red)">⚠ ' + esc(me.google.error) + '</p>' : ''}<button class="btn go" id="gcon" ${me.google.ready ? '' : 'disabled'}>Connect Google Calendar</button>${me.google.ready ? '' : '<p class="hint">Google sign-in is not switched on on this server yet. Use a calendar link below meanwhile.</p>'}`}<p class="hint" id="gmsg"></p></div>`;
   shell(`<h1>Calendar & embed</h1>
-    ${me.google.ready || me.google.connected ? GCARD() : ''}
+    ${me.google.ready || me.google.connected ? GCARD() : ''}${VCARD('zoom', '📹')}${VCARD('teams', '🟪')}
     <div class="card"><h3>📆 Check my calendar for conflicts</h3><p class="hint">Paste the <b>secret iCal address</b> of your calendar. Slotly then hides any time you're already busy.</p>
       <details class="hint"><summary>Where do I find it?</summary><p><b>Google Calendar:</b> Settings → your calendar → Integrate calendar → "Secret address in iCal format".<br><b>Outlook:</b> Settings → Calendar → Shared calendars → Publish a calendar → ICS link.<br><b>Apple iCloud:</b> Calendar → share → Public calendar → copy link.</p></details>
       <div class="row" style="flex-wrap:nowrap"><input id="ics" type="url" placeholder="https://calendar.google.com/calendar/ical/…/basic.ics" value="${esc(me.ics)}"><button class="btn go" id="icss">Connect</button></div>
@@ -213,6 +217,8 @@ async function integrations() {
   hooks().catch(() => {}); $('#hadd').onclick = async () => { $('#hmsg').textContent = ''; try { await api('webhooks', { method: 'POST', body: { url: $('#hurl').value.trim(), events: $$('.hev').filter(x => x.checked).map(x => x.value) } }); $('#hurl').value = ''; toast('Webhook added'); hooks(); } catch (e) { $('#hmsg').textContent = '⚠ ' + e.message; } };
   $('#embev').onchange = emb; emb(); ['emb1', 'emb2', 'emb3'].forEach(i => $('#' + i).onclick = e => { e.target.select(); copy(e.target.value, 'Copied'); });
   const gq = new URLSearchParams(location.search).get('google'); if (gq && $('#gmsg')) { $('#gmsg').textContent = { ok: '✓ Google Calendar connected.', cancelled: 'You cancelled the Google sign-in.', expired: 'That sign-in took too long. Try again.', failed: '⚠ Google did not connect. Try again.' }[gq] || ''; history.replaceState(null, '', '/app/integrations'); }
+  $$('[data-vcon]').forEach(x => x.onclick = async () => { try { const j = await api('video/' + x.dataset.vcon + '/connect', { method: 'POST', body: {} }); location.href = j.url; } catch (e) { $('#vmsg_' + x.dataset.vcon).textContent = '⚠ ' + e.message; } });
+  $$('[data-vdis]').forEach(x => x.onclick = async () => { if (!confirm(`Disconnect ${VNAME[x.dataset.vdis]}? New bookings will not get their own meeting link.`)) return; me = await api('video/' + x.dataset.vdis + '/disconnect', { method: 'POST', body: {} }); integrations(); });
   if ($('#gcon')) $('#gcon').onclick = async () => { try { const j = await api('google/connect', { method: 'POST', body: {} }); location.href = j.url; } catch (e) { $('#gmsg').textContent = '⚠ ' + e.message; } };
   if ($('#sconn')) $('#sconn').onclick = async () => { $('#smsg').textContent = 'Checking with Stripe…'; try { me = await api('me', { method: 'PUT', body: { stripeKey: $('#skey').value } }); toast('Stripe connected'); integrations(); } catch (e) { $('#smsg').textContent = '⚠ ' + e.message; } };
   if ($('#sdis')) $('#sdis').onclick = async () => { if (!confirm('Disconnect Stripe? Paid event types will not take new bookings until you connect again.')) return; me = await api('me', { method: 'PUT', body: { stripeKey: '' } }); integrations(); };
@@ -263,7 +269,8 @@ async function booking(name, slug) {
   let tz = localStorage.getItem('sl_tz') || myTz(); if (!TZS.includes(tz)) tz = myTz();
   let h24 = localStorage.getItem('sl_h24') === '1', now = new Date(), view = { y: now.getFullYear(), m: now.getMonth() }, all = [], byDay = {}, selDay = null, selTime = null, step = 'pick', loaded = {}, old = null, jumped = false;
   if (resch && rtok) { try { old = await api(`booking/${resch}?t=${encodeURIComponent(rtok)}`); } catch (_) {} }
-  const info = () => `<div class="info"><div class="av">${esc(host.display[0].toUpperCase())}</div><div class="host">${esc(host.display)}</div><h1>${esc(ev.title)}</h1><div class="meta"><span>🕑 ${durTxt(ev.duration)}</span>${ev.price > 0 ? `<span>💳 ${money(ev.price, ev.currency)}</span>` : ''}<span>${locShow(ev.location)}</span>${ev.seats > 1 ? `<span>👥 Group event</span>` : ''}${selTime ? `<span>📅 ${fTime(selTime, tz, h24)} – ${fTime(selTime + ev.duration * 6e4, tz, h24)}, ${fDay(selTime, tz)}</span><span>🌐 ${esc(tzLabel(tz, selTime))}</span>` : ''}</div>${ev.description && step !== 'done' ? `<div class="desc">${esc(ev.description)}</div>` : ''}</div>`;
+  let PB = null; if (q.get('pass') && q.get('pt') && !old) { try { PB = (await api(`pkgbuy/${encodeURIComponent(q.get('pass'))}?t=${encodeURIComponent(q.get('pt'))}`)).buy; } catch (_) {} if (PB && PB.left < 1) return notFound('You have used all the sessions in this package.'); }
+  const info = () => `<div class="info"><div class="av">${esc(host.display[0].toUpperCase())}</div><div class="host">${esc(host.display)}</div><h1>${esc(ev.title)}</h1><div class="meta"><span>🕑 ${durTxt(ev.duration)}</span>${PB ? `<span>📦 ${esc(PB.package.title)}: ${PB.left} of ${PB.sessions} sessions left</span>` : ev.price > 0 ? `<span>💳 ${money(ev.price, ev.currency)}</span>` : ''}<span>${locShow(ev.location)}</span>${ev.seats > 1 ? `<span>👥 Group event</span>` : ''}${selTime ? `<span>📅 ${fTime(selTime, tz, h24)} – ${fTime(selTime + ev.duration * 6e4, tz, h24)}, ${fDay(selTime, tz)}</span><span>🌐 ${esc(tzLabel(tz, selTime))}</span>` : ''}</div>${ev.description && step !== 'done' ? `<div class="desc">${esc(ev.description)}</div>` : ''}</div>`;
   async function load(y, m) { // slots for a month (plus a day each side, because of time zones)
     const k = y + '-' + m; if (loaded[k]) return; loaded[k] = 1; const from = Date.UTC(y, m, 1) - 864e5, to = Date.UTC(y, m + 1, 1) + 864e5;
     const r = await api(`p/${name}/${slug}/slots?from=${from}&to=${to}${old ? '&reschedule=' + resch : ''}`); all = [...new Set(all.concat(r.slots))].sort((a, b) => a - b); index();
@@ -298,14 +305,15 @@ async function booking(name, slug) {
         ${(ev.questions || []).map(qq => `<label class="lab" for="q_${qq.id}">${esc(qq.label)}${qq.required ? ' *' : ''}</label>${qq.type === 'textarea' ? `<textarea id="q_${qq.id}" rows="3" ${qq.required ? 'required' : ''}></textarea>` : `<input id="q_${qq.id}" type="${qq.type === 'phone' ? 'tel' : 'text'}" ${qq.required ? 'required' : ''}>`}`).join('')}
         ${ev.guests !== false ? `<div id="gwrap"><button type="button" class="btn small" id="addg">＋ Add guests</button></div>` : ''}
         <label class="lab" for="bnotes">Please share anything that will help prepare for our meeting.</label><textarea id="bnotes" rows="3" maxlength="1000"></textarea>
-        <p class="hint">By booking you agree to receive e-mails about this meeting.</p><button class="btn go big" type="submit" id="bgo" style="margin-top:8px">${old ? 'Reschedule Event' : ev.price > 0 ? 'Continue to payment · ' + money(ev.price, ev.currency) : 'Schedule Event'}</button><p id="berr" style="color:var(--red)"></p></form></div></div></div>`;
+        <p class="hint">By booking you agree to receive e-mails about this meeting.</p><button class="btn go big" type="submit" id="bgo" style="margin-top:8px">${old ? 'Reschedule Event' : PB ? 'Book with my package' : ev.price > 0 ? 'Continue to payment · ' + money(ev.price, ev.currency) : 'Schedule Event'}</button><p id="berr" style="color:var(--red)"></p></form></div></div></div>`;
       $('#back').onclick = () => { step = 'pick'; draw(); };
       if ($('#addg')) $('#addg').onclick = () => { $('#gwrap').innerHTML = '<label class="lab" for="bg">Guest email(s)</label><textarea id="bg" rows="2" maxlength="1300" placeholder="name@example.com, other@example.com"></textarea><p class="hint">Separate with commas. Up to 10 guests; they get the invitation too.</p>'; $('#bg').focus(); };
       $('#bf').onsubmit = async e => { e.preventDefault(); $('#bgo').disabled = true; $('#berr').textContent = '';
         const answers = {}; (ev.questions || []).forEach(qq => answers[qq.id] = $('#q_' + qq.id).value);
-        try { window._who = { name: $('#bn').value, email: ($('#be') || {}).value || '' }; const r = await api(`p/${name}/${slug}/book`, { body: { once: once || undefined, name: $('#bn').value, email: $('#be').value, start: selTime, tz, notes: $('#bnotes').value, guests: $('#bg') ? $('#bg').value : '', phone: $('#bp') ? $('#bp').value : '', location: $('#bl') ? $('#bl').value : '', answers, form: new URLSearchParams(location.search).get('form') || '', ...(old ? { reschedule: resch, token: rtok } : {}) } });
+        try { window._who = { name: $('#bn').value, email: ($('#be') || {}).value || '' }; const r = await api(`p/${name}/${slug}/book`, { body: { once: once || undefined, name: $('#bn').value, email: $('#be').value, start: selTime, tz, notes: $('#bnotes').value, guests: $('#bg') ? $('#bg').value : '', phone: $('#bp') ? $('#bp').value : '', location: $('#bl') ? $('#bl').value : '', answers, form: new URLSearchParams(location.search).get('form') || '', ...(PB ? { pass: PB.id, passToken: q.get('pt') } : {}), ...(old ? { reschedule: resch, token: rtok } : {}) } });
           if (r.pay) { $('#bgo').textContent = 'Opening secure payment…'; (EMBED ? window.top : window).location.href = r.pay; return; }
           step = 'done'; window._bk = r; draw(); } catch (er) { $('#berr').textContent = er.message; $('#bgo').disabled = false; if (er.status === 409) { loaded = {}; all = []; await load(view.y, view.m); setTimeout(() => { step = 'pick'; selTime = null; draw(); }, 1500); } } };
+      if (PB) { if (!$('#bn').value) $('#bn').value = PB.name; if ($('#be') && !$('#be').value) $('#be').value = PB.email; }
       $('#bn').focus();
     } else {
       const r = window._bk.booking, end = r.end, Z = t => new Date(t).toISOString().replace(/[-:]/g, '').replace(/\.\d{3}/, ''), title = `${ev.title} with ${host.display}`, details = `${ev.description || ''}\n\nReschedule or cancel: ${r.manage}`;
@@ -544,11 +552,63 @@ async function route() {
   if ((m = p.match(/^\/booking\/([\w-]+)$/))) return manage(m[1]);
   if (p.startsWith('/app')) { if (!me) return go('/login');
     if (p === '/app') return meetings(); if (p === '/app/events') return eventTypes(); if ((m = p.match(/^\/app\/events\/([\w-]+)$/))) return eventEditor(m[1]);
+    if (p === '/app/packages') return packagesPage();
     if (p === '/app/availability') return availability(); if (p === '/app/contacts') return contacts(); if (p === '/app/analytics') return analytics(); if (p === '/app/workflows') return workflows(); if (p === '/app/team') return teamPage(); if (p === '/app/routing') return routingForms(); if (p === '/app/polls') return polls(); if ((m = p.match(/^\/app\/routing\/([\w-]+)$/))) return formEditor(m[1]); if (p === '/app/integrations') return integrations(); if (p === '/app/settings') return settings(); if (p === '/app/billing') return billing(); return meetings(); }
   if ((m = p.match(/^\/poll\/([\w-]+)\/?$/))) return publicPoll(m[1]);
+  if ((m = p.match(/^\/pkg\/([\w-]+)\/?$/))) return publicPkg(m[1]);
   if ((m = p.match(/^\/f\/([a-z0-9_-]+)\/([a-z0-9-]+)\/?$/))) return publicForm(m[1], m[2]);
   if ((m = p.match(/^\/([a-z0-9_-]+)\/([a-z0-9-]+)\/?$/))) return booking(m[1], m[2]);
   if ((m = p.match(/^\/([a-z0-9_-]+)\/?$/))) return profile(m[1]);
   notFound();
 }
 (async () => { try { INFO = await (await fetch('/api/info')).json(); } catch (_) {} if (token) { try { me = await api('me'); } catch (_) {} } route(); })();
+
+
+// ---------- meeting packages (host) ----------
+async function packagesPage() {
+  const [{ packages }, { events }] = await Promise.all([api('packages'), api('events')]); const mine = events.filter(e => !e.kind || e.kind === 'solo');
+  shell(`<div class="row" style="justify-content:space-between;align-items:center"><h1>Packages</h1><button class="btn go" id="pnew">+ New package</button></div>
+    <p class="hint">Sell several sessions at once, like "5 coaching calls". The buyer pays once, then books each session from their own link.${me.pay.connected ? '' : ' Free packages work right away; to charge for them, connect Stripe under Calendar &amp; integrations.'}</p>
+    ${packages.length ? `<div class="cards">${packages.map(x => `<div class="card pkg ${x.active ? '' : 'off'}"><h3>📦 ${esc(x.title)}</h3><p class="dim">${x.sessions} × ${esc(x.eventTitle)}${x.days ? ` · use within ${x.days} days` : ''}</p>
+      <p class="big">${x.price > 0 ? money(x.price, x.currency) : 'Free'}</p><p class="hint">${x.sold} sold · ${x.used} session${x.used === 1 ? '' : 's'} booked${x.active ? '' : ' · <b>not on sale</b>'}</p>
+      <div class="row"><button class="btn sm" data-pc="${x.id}">Copy link</button><button class="btn sm" data-pe="${x.id}">Edit</button><button class="btn sm" data-pb="${x.id}">Buyers</button><button class="btn sm" data-pd="${x.id}">Delete</button></div></div>`).join('')}</div>`
+      : `<div class="card" style="text-align:center"><p>No packages yet.</p><button class="btn go" id="pnew2">Create your first package</button></div>`}`, '/app/packages');
+  const edit = x => { x = x || { title: '', sessions: 5, price: 0, currency: 'usd', days: 0, description: '', event: (mine[0] || {}).id, active: true };
+    if (!mine.length) return toast('Make an event type first.');
+    modal(`<h3>${x.id ? 'Edit package' : 'New package'}</h3><label class="lab" for="pt">Name</label><input id="pt" type="text" maxlength="100" value="${esc(x.title)}" placeholder="5 coaching sessions">
+      <label class="lab" for="pev">Event type</label><select id="pev">${mine.map(e => `<option value="${e.id}" ${e.id === x.event ? 'selected' : ''}>${esc(e.title)} (${durTxt(e.duration)})</option>`).join('')}</select>
+      <div class="fgrid"><div><label class="lab" for="ps">Sessions</label><input id="ps" type="number" min="1" max="50" value="${x.sessions}"></div><div><label class="lab" for="pdays">Use within (days)</label><input id="pdays" type="number" min="0" max="730" value="${x.days || 0}"><p class="hint">0 = no end date</p></div></div>
+      <div class="fgrid"><div><label class="lab" for="pp">Price</label><input id="pp" type="number" min="0" step="0.01" value="${x.price}" ${me.pay.connected ? '' : 'disabled'}><p class="hint">${me.pay.connected ? '0 = free' : 'Connect Stripe to charge'}</p></div><div><label class="lab" for="pcur">Currency</label><select id="pcur">${['usd', 'gbp', 'eur', 'inr', 'cad', 'aud'].map(k => `<option ${k === x.currency ? 'selected' : ''}>${k}</option>`).join('')}</select></div></div>
+      <label class="lab" for="pdesc">Description</label><textarea id="pdesc" rows="3" maxlength="1000" placeholder="What is included?">${esc(x.description)}</textarea>
+      ${x.id ? `<label class="row small"><input type="checkbox" id="pact" ${x.active ? 'checked' : ''}> On sale</label>` : ''}<p id="perr" style="color:var(--red)"></p>
+      <div class="row"><button class="btn go" id="psave">${x.id ? 'Save' : 'Create package'}</button><button class="btn" onclick="closeModal()">Cancel</button></div>`);
+    $('#psave').onclick = async () => { $('#perr').textContent = ''; const body = { title: $('#pt').value, event: $('#pev').value, sessions: +$('#ps').value, days: +$('#pdays').value, price: +$('#pp').value || 0, currency: $('#pcur').value, description: $('#pdesc').value, ...($('#pact') ? { active: $('#pact').checked } : {}) };
+      try { await api(x.id ? 'packages/' + x.id : 'packages', { method: x.id ? 'PUT' : 'POST', body }); closeModal(); toast(x.id ? 'Package saved' : 'Package created'); packagesPage(); } catch (e) { $('#perr').textContent = e.message; if (e.status === 402) { closeModal(); go('/app/billing'); } } }; };
+  [$('#pnew'), $('#pnew2')].forEach(x => x && (x.onclick = () => edit()));
+  $$('[data-pe]').forEach(b => b.onclick = () => edit(packages.find(x => x.id === b.dataset.pe)));
+  $$('[data-pc]').forEach(b => b.onclick = () => copy(packages.find(x => x.id === b.dataset.pc).url, 'Link copied'));
+  $$('[data-pd]').forEach(b => b.onclick = async () => { const x = packages.find(y => y.id === b.dataset.pd); if (!confirm(x.sold ? 'People bought this package, so it is taken off sale; their sessions still work. Continue?' : 'Delete this package?')) return; await api('packages/' + x.id, { method: 'DELETE' }); packagesPage(); });
+  $$('[data-pb]').forEach(b => b.onclick = async () => { const { buyers } = await api('packages/' + b.dataset.pb + '/buyers');
+    modal(`<h3>Buyers</h3>${buyers.length ? `<table class="tbl"><tr><th>Name</th><th>Sessions left</th><th>Bought</th></tr>${buyers.map(x => `<tr><td>${esc(x.name)}<br><span class="dim small">${esc(x.email)}</span></td><td>${x.left} of ${x.sessions}</td><td>${new Date(x.created).toLocaleDateString()}</td></tr>`).join('')}</table>` : '<p class="dim">Nobody has bought it yet.</p>'}<div class="row"><button class="btn" onclick="closeModal()">Close</button></div>`); });
+}
+
+// ---------- meeting packages (public buy page) ----------
+async function publicPkg(pid) {
+  const q = new URLSearchParams(location.search); let d; try { d = await api('pkg/' + pid); } catch (e) { if (!q.get('b')) return notFound(e.message); d = null; }
+  const color = d ? d.host.color : '#0b6e4f'; document.documentElement.style.setProperty('--brand', color);
+  const done = B => { $('#root').innerHTML = `<div class="pub"><div class="card" style="max-width:520px;text-align:center"><div style="font-size:44px">📦</div><h1>You're all set</h1><p>${esc(B.package.title)} with ${esc(B.package.host)}</p>
+      <p class="big">${B.left} of ${B.sessions} session${B.sessions === 1 ? '' : 's'} left</p>${B.expires ? `<p class="hint">Use them by ${new Date(B.expires).toLocaleDateString()}.</p>` : ''}
+      ${B.left > 0 && B.useUrl ? `<a class="btn go big" href="${esc(B.useUrl)}">Book a session</a>` : ''}<p class="hint">We e-mailed this link to ${esc(B.email)}. Keep it: you book every session from it.</p>
+      ${B.bookings.length ? `<div style="text-align:left;margin-top:12px"><b>Your sessions</b>${B.bookings.map(x => `<p class="small">${new Date(x.start).toLocaleString()} · ${x.status === 'confirmed' ? `<a href="${esc(x.manage)}">manage</a>` : x.status}</p>`).join('')}</div>` : ''}</div></div>`; };
+  if (q.get('b') && q.get('t')) { try { const j = q.get('paid') ? await api('pkgbuy/' + q.get('b') + '/paid', { body: { token: q.get('t') } }) : await api('pkgbuy/' + q.get('b') + '?t=' + encodeURIComponent(q.get('t'))); return done(j.buy); }
+    catch (e) { if (!d) return notFound(e.message); toast(e.message); } }
+  const P = d.package;
+  $('#root').innerHTML = `<div class="pub"><div class="card" style="max-width:520px"><p class="dim">${esc(d.host.display)}</p><h1>📦 ${esc(P.title)}</h1>
+    <div class="meta"><span>🗓 ${P.sessions} × ${esc(P.event.title)}</span><span>🕑 ${durTxt(P.event.duration)} each</span>${P.event.location ? `<span>📍 ${esc(P.event.location)}</span>` : ''}${P.days ? `<span>⏳ use within ${P.days} days</span>` : ''}</div>
+    ${P.description ? `<p style="white-space:pre-wrap">${esc(P.description)}</p>` : ''}<p class="big">${P.price > 0 ? money(P.price, P.currency) : 'Free'}${P.price > 0 && P.sessions > 1 ? ` <span class="dim small">(${money(P.price / P.sessions, P.currency)} a session)</span>` : ''}</p>
+    <form id="pf"><label class="lab" for="pn">Name</label><input id="pn" type="text" required maxlength="80" autocomplete="name"><label class="lab" for="pe">Email</label><input id="pe" type="email" required maxlength="120" autocomplete="email">
+      <button class="btn go big" id="pgo" style="margin-top:12px">${P.price > 0 ? 'Buy for ' + money(P.price, P.currency) : 'Get the package'}</button><p id="perr" style="color:var(--red)"></p></form></div></div>`;
+  $('#pf').onsubmit = async e => { e.preventDefault(); $('#pgo').disabled = true; $('#perr').textContent = '';
+    try { const j = await api('pkg/' + pid + '/buy', { body: { name: $('#pn').value, email: $('#pe').value } }); if (j.pay) { $('#pgo').textContent = 'Opening secure payment…'; location.href = j.pay; return; }
+      history.replaceState(null, '', `/pkg/${pid}?b=${j.buy.id}&t=${j.token}`); done(j.buy); } catch (er) { $('#perr').textContent = er.message; $('#pgo').disabled = false; } };
+}

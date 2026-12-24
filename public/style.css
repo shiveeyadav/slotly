@@ -92,3 +92,5 @@ textarea{resize:vertical}label.lab{display:block;font-weight:700;font-size:13px;
 .cm .dot{width:10px;height:10px;border-radius:50%;display:inline-block}
 
 .hook{display:flex;justify-content:space-between;gap:10px;align-items:center;border:1px solid #e3e8e6;border-radius:10px;padding:10px;margin:6px 0;word-break:break-all}.hook .row{flex-wrap:nowrap}
+
+.card.pkg.off{opacity:.6}.card.pkg .big{font-size:22px;font-weight:800;margin:6px 0}.pub .big{font-size:22px;font-weight:800}
