@@ -115,7 +115,7 @@ async function videoAdd(b) { const ev = db.events[b.event], u = db.users[b.owner
     if (pv === 'zoom') { const j = await vApi(u, 'zoom', 'POST', 'users/me/meetings', { topic, type: 2, start_time: new Date(b.start).toISOString().replace(/\.\d{3}Z$/, 'Z'), duration: Math.round((b.end - b.start) / MIN), timezone: 'UTC', settings: { join_before_host: true, waiting_room: false } });
       b.video = { provider: 'zoom', url: j.join_url, id: String(j.id) }; }
     else { const j = await vApi(u, 'teams', 'POST', 'me/onlineMeetings', { subject: topic, startDateTime: new Date(b.start).toISOString(), endDateTime: new Date(b.end).toISOString() }); b.video = { provider: 'teams', url: j.joinWebUrl, id: j.id }; }
-    save(); } catch (e) { console.error('video add', pv, b.id, e.message); } }
+    if (u.video[pv].error) u.video[pv].error = ''; save(); } catch (e) { console.error('video add', pv, b.id, e.message); u.video[pv].error = pv === 'teams' && /personal|MSA|not supported|Forbidden|403/i.test(e.message) ? 'Teams meetings need a Microsoft 365 work or school account. Personal Outlook or Hotmail accounts cannot make Teams links.' : `The last ${VIDEO[pv].name} link could not be made: ${e.message}`; save(); } }
 async function videoRemove(b) { const u = b.video && db.users[b.owner]; if (!u) return;
   try { await vApi(u, b.video.provider, 'DELETE', b.video.provider === 'zoom' ? 'meetings/' + encodeURIComponent(b.video.id) : 'me/onlineMeetings/' + encodeURIComponent(b.video.id)); } catch (e) { console.error('video remove', b.id, e.message); } }
 // Meeting packages (like Calendly's): sell a bundle of sessions of one event type; the buyer books them one by one.
