@@ -12,6 +12,11 @@ const http = require('http'), crypto = require('crypto'), fs = require('fs'), pa
 const PORT = process.env.PORT || 3000, DATA_DIR = process.env.DATA_DIR || path.join(__dirname, 'data'), PUB = path.join(__dirname, 'public');
 fs.mkdirSync(DATA_DIR, { recursive: true });
 const PUBLIC_URL = (process.env.PUBLIC_URL || '').replace(/\/$/, '');
+// text-message reminders through Twilio (optional): TWILIO_SID, TWILIO_TOKEN and TWILIO_FROM (a Twilio number) or TWILIO_MSID (a messaging service)
+const TW_SID = process.env.TWILIO_SID || '', TW_TOKEN = process.env.TWILIO_TOKEN || '', TW_FROM = process.env.TWILIO_FROM || '', TW_MSID = process.env.TWILIO_MSID || '', TW_API = process.env.TWILIO_API || 'https://api.twilio.com/2010-04-01/';
+const SMS = !!(TW_SID && TW_TOKEN && (TW_FROM || TW_MSID));
+async function sms(to, body) { if (!SMS || !/^\+\d{8,15}$/.test(to || '')) return false; try { const r = await fetch(`${TW_API}Accounts/${TW_SID}/Messages.json`, { method: 'POST', headers: { Authorization: 'Basic ' + Buffer.from(TW_SID + ':' + TW_TOKEN).toString('base64'), 'Content-Type': 'application/x-www-form-urlencoded' }, body: new URLSearchParams({ To: to, Body: body.slice(0, 320), ...(TW_MSID ? { MessagingServiceSid: TW_MSID } : { From: TW_FROM }) }), signal: AbortSignal.timeout(15000) }); if (!r.ok) console.error('sms', r.status, (await r.text()).slice(0, 200)); return r.ok; } catch (e) { console.error('sms', e.message); return false; } }
+const e164 = v => { const d = String(v || '').replace(/[^\d+]/g, ''); return /^\+\d{8,15}$/.test(d) ? d : /^00\d{8,15}$/.test(d) ? '+' + d.slice(2) : ''; };
 const RESEND = process.env.RESEND_API_KEY || '', MAIL_FROM = process.env.MAIL_FROM || 'Slotly <onboarding@resend.dev>';
 const G_TOKEN = process.env.GOOGLE_TOKEN_URL || 'https://oauth2.googleapis.com/token', G_API = process.env.GOOGLE_API || 'https://www.googleapis.com/calendar/v3/', G_AUTH = process.env.GOOGLE_AUTH_URL || 'https://accounts.google.com/o/oauth2/v2/auth';
 const GOOGLE_ID = process.env.GOOGLE_CLIENT_ID || '', GOOGLE_SECRET = process.env.GOOGLE_CLIENT_SECRET || ''; // Google Calendar: real two-way sync + Meet links
@@ -278,6 +283,8 @@ setInterval(() => { // reminders 24 h and 1 h before (Standard and Teams), and e
   for (const b of Object.values(db.bookings)) {
     if (b.status === 'pending' && b.holdUntil < now) { b.status = 'expired'; ch = true; continue; }
     if (b.status !== 'confirmed' || b.start < now) continue; const u = db.users[b.owner], ev = db.events[b.event]; if (!u || !ev || planOf(u) === 'free' || ev.reminders === false) continue;
+    if (ev.sms && b.invitee.smsOk && SMS) for (const [k, ms] of [['s24', DAY], ['s1', 60 * MIN]]) if (!b[k] && b.start - now <= ms && b.start - now > ms - 30 * MIN) { b[k] = true; ch = true;
+      sms(e164(b.invitee.phone), `Reminder: ${ev.title} with ${u.display || u.name} ${k === 's1' ? 'in 1 hour' : 'tomorrow'}, ${fmtWhen(b.start, b.invitee.tz || u.tz)}.${locText(ev, b) ? ' ' + locText(ev, b).slice(0, 120) + '.' : ''} ${b.manage ? 'Change or cancel: ' + b.manage : ''}`); }
     for (const [k, ms] of [['r24', DAY], ['r1', 60 * MIN]]) if (!b[k] && b.start - now <= ms && b.start - now > ms - 30 * MIN) { b[k] = true; ch = true; mail(b.invitee.email, `Reminder: ${ev.title} ${k === 'r1' ? 'in 1 hour' : 'tomorrow'}`, card('Reminder', [['What', ev.title], ['When', fmtWhen(b.start, b.invitee.tz || u.tz)], ['Where', locText(ev, b) || '—']], ['Reschedule or cancel', b.manage])); }
   }
   if (ch) save();
@@ -310,7 +317,7 @@ const meOut = u => ({ name: u.name, display: u.display || u.name, email: u.email
   video: Object.fromEntries(Object.keys(VIDEO).map(k => [k, { ready: !!VIDEO[k].id, connected: videoOn(u, k), email: ((u.video || {})[k] || {}).email || '', error: ((u.video || {})[k] || {}).error || '' }])),
   pay: { connected: !!u.stripeKey, test: /_test_/.test(u.stripeKey || ''), account: u.stripeAccount || '' } });
 const evOut = e => ({ id: e.id, slug: e.slug, title: e.title, duration: e.duration, description: e.description || '', color: e.color, location: e.location || { type: 'meet' }, schedule: e.schedule, bufBefore: e.bufBefore || 0, bufAfter: e.bufAfter || 0,
-  notice: e.notice ?? 240, maxPerDay: e.maxPerDay || 0, window: e.window || 60, increment: e.increment || 0, questions: e.questions || [], seats: e.seats || 1, active: e.active !== false, secret: !!e.secret, reminders: e.reminders !== false, guests: e.guests !== false, created: e.created, kind: e.kind || 'solo', hosts: e.hosts || [], redirect: e.redirect || '', price: e.price || 0, currency: e.currency || 'usd' });
+  notice: e.notice ?? 240, maxPerDay: e.maxPerDay || 0, window: e.window || 60, increment: e.increment || 0, questions: e.questions || [], seats: e.seats || 1, active: e.active !== false, secret: !!e.secret, reminders: e.reminders !== false, sms: !!e.sms, guests: e.guests !== false, created: e.created, kind: e.kind || 'solo', hosts: e.hosts || [], redirect: e.redirect || '', price: e.price || 0, currency: e.currency || 'usd' });
 const pollOut = (p, owner) => ({ id: p.id, title: p.title, duration: p.duration, note: p.note || '', options: p.options, status: p.status, booked: p.booked ?? null, created: p.created,
   votes: Object.values(p.votes).map(v => ({ name: v.name, yes: v.yes, ...(owner ? { email: v.email } : {}) })), counts: p.options.map((_, i) => Object.values(p.votes).filter(v => v.yes.includes(i)).length) });
 const bOut = (b, host) => { const ev = db.events[b.event] || (b.poll && db.polls && db.polls[b.poll] ? { title: db.polls[b.poll].title, color: '#7c3aed' } : {}), hu = db.users[b.owner] || {}; return { hostName: hu.display || hu.name || '', hostUser: b.owner, cohosts: b.cohosts || [], id: b.id, event: b.event, eventTitle: ev.title, color: ev.color, start: b.start, end: b.end, status: b.status, invitee: host ? b.invitee : { name: b.invitee.name, tz: b.invitee.tz }, location: locText(ev, b), reason: b.reason || '', created: b.created, noShow: !!b.noShow, paid: b.paid ? { amount: b.paid.amount, currency: b.paid.currency, refunded: !!b.refunded } : null, ...(host ? { manage: b.manage } : {}) }; };
@@ -324,7 +331,7 @@ function sanitizeEvent(b, e, owner) {
   const n = (v, lo, hi, d) => { v = Math.round(+v); return isFinite(v) ? Math.max(lo, Math.min(hi, v)) : d; };
   const sch = db.schedules[b.schedule] && db.schedules[b.schedule].owner === owner ? b.schedule : (Object.values(db.schedules).find(s => s.owner === owner) || {}).id;
   return { title, slug, duration: durs, description: clean(b.description, 2000), color: /^#[0-9a-f]{6}$/i.test(b.color) ? b.color : '#0b6e4f', location: loc, schedule: sch, bufBefore: n(b.bufBefore, 0, 240, 0), bufAfter: n(b.bufAfter, 0, 240, 0),
-    notice: n(b.notice, 0, 43200, 240), maxPerDay: n(b.maxPerDay, 0, 100, 0), window: n(b.window, 1, 365, 60), increment: n(b.increment, 0, 240, 0), questions: qs, seats: n(b.seats, 1, 500, 1), active: b.active !== false, secret: !!b.secret, reminders: b.reminders !== false, guests: b.guests !== false,
+    notice: n(b.notice, 0, 43200, 240), maxPerDay: n(b.maxPerDay, 0, 100, 0), window: n(b.window, 1, 365, 60), increment: n(b.increment, 0, 240, 0), questions: qs, seats: n(b.seats, 1, 500, 1), active: b.active !== false, secret: !!b.secret, reminders: b.reminders !== false, sms: !!b.sms, guests: b.guests !== false,
     redirect: /^https:\/\/[^\s]{3,}$/.test(String(b.redirect || '').trim()) ? clean(b.redirect, 500) : '', // after booking, send people to this page (like Calendly)
     price: Math.max(0, Math.min(100000, Math.round((+b.price || 0) * 100) / 100)), currency: CUR.includes(b.currency) ? b.currency : 'usd',
     kind: ['roundrobin', 'collective'].includes(b.kind) ? b.kind : 'solo', hosts: (Array.isArray(b.hosts) ? b.hosts : []).map(x => clean(x, 30).toLowerCase()).filter(x => db.users[x]).slice(0, 30) };
@@ -364,14 +371,14 @@ const server = http.createServer(async (req, res) => {
     if (p.startsWith('/api/')) {
       const me = userOf(req), b = ['POST', 'PUT', 'DELETE'].includes(req.method) ? await body(req) : {}, ip = String(req.headers['x-forwarded-for'] || req.socket.remoteAddress).split(',')[0].trim();
       const M = (m, re) => req.method === m && (typeof re === 'string' ? p === re : p.match(re)); let m;
-      if (M('GET', '/api/info')) return send(res, 200, { payments: !!STRIPE, email: !!RESEND, google: !!GOOGLE_ID, currency: CURRENCY, plans: Object.entries(PLANS).map(([k, v]) => ({ id: k, ...v })) });
+      if (M('GET', '/api/info')) return send(res, 200, { sms: SMS, payments: !!STRIPE, email: !!RESEND, google: !!GOOGLE_ID, currency: CURRENCY, plans: Object.entries(PLANS).map(([k, v]) => ({ id: k, ...v })) });
 
       // ----- public booking -----
       if ((m = M('GET', /^\/api\/p\/([a-z0-9_-]+)$/))) { const u = db.users[m[1]]; if (!u) return send(res, 404, { error: 'This page does not exist.' });
         return send(res, 200, { host: { name: u.name, display: u.display || u.name, welcome: u.welcome || '', color: u.color || '#0b6e4f', avatar: u.avatar || '', tz: u.tz }, branding: planOf(u) === 'free', events: Object.values(db.events).filter(e => e.owner === u.name && e.active !== false && !e.secret).sort((a, c) => a.created - c.created).map(evOut).map(({ id: _, schedule, ...e }) => e) }); }
       if ((m = M('GET', /^\/api\/p\/([a-z0-9_-]+)\/([a-z0-9-]+)$/))) { const u = db.users[m[1]], ev = u && Object.values(db.events).find(e => e.owner === u.name && e.slug === m[2]); if (!ev || ev.active === false) return send(res, 404, { error: 'This event is not available.' });
         { const o = url.searchParams.get('once'); if (o) { const k = (db.onces || {})[o]; if (!k || k.event !== ev.id) return send(res, 404, { error: 'This one-time link is not valid.' }); if (k.used) return send(res, 410, { error: 'This one-time link has already been used to book.' }); } }
-        const { schedule, ...e } = evOut(ev); return send(res, 200, { host: { name: u.name, display: u.display || u.name, color: u.color || '#0b6e4f', avatar: u.avatar || '', tz: u.tz }, branding: planOf(u) === 'free', event: e }); }
+        const { schedule, ...e } = evOut(ev); e.sms = !!(e.sms && SMS && planOf(u) !== 'free'); return send(res, 200, { host: { name: u.name, display: u.display || u.name, color: u.color || '#0b6e4f', avatar: u.avatar || '', tz: u.tz }, branding: planOf(u) === 'free', event: e }); }
       if ((m = M('GET', /^\/api\/p\/([a-z0-9_-]+)\/([a-z0-9-]+)\/slots$/))) { const u = db.users[m[1]], ev = u && Object.values(db.events).find(e => e.owner === u.name && e.slug === m[2]); if (!ev || ev.active === false) return send(res, 404, { error: 'Not available' });
         const from = +url.searchParams.get('from') || Date.now(), to = Math.min(+url.searchParams.get('to') || from + 35 * DAY, from + 45 * DAY); const ex = url.searchParams.get('reschedule');
         return send(res, 200, { slots: await slotsAll(ev, from, to, ex) }); }
@@ -388,7 +395,7 @@ const server = http.createServer(async (req, res) => {
         let old = null; if (b.reschedule) { old = db.bookings[b.reschedule]; if (!old || old.token !== b.token || old.status !== 'confirmed') return send(res, 400, { error: 'This booking can no longer be changed.' }); }
         const free = await slotsAll(ev, start - 1, start + 1, old && old.id); if (!free.includes(start)) return send(res, 409, { error: 'Sorry, that time was just taken. Please pick another.' });
         const host = ev.kind === 'roundrobin' ? await pickHost(ev, start, old && old.id) : u.name; if (!host) return send(res, 409, { error: 'Sorry, that time was just taken. Please pick another.' });
-        const bk = { id: id(8), token: id(12), event: ev.id, owner: host, ...(ev.kind === 'collective' ? { cohosts: teamHosts(ev).filter(n => n !== u.name) } : {}), ...(b.form ? { form: clean(b.form, 20) } : {}), start, end: start + ev.duration * MIN, status: 'confirmed', created: Date.now(), invitee: { name, email, tz, notes: clean(b.notes, 1000), phone: clean(b.phone, 40), location: clean(b.location, 200), answers, ...(guests.length ? { guests } : {}) } };
+        const bk = { id: id(8), token: id(12), event: ev.id, owner: host, ...(ev.kind === 'collective' ? { cohosts: teamHosts(ev).filter(n => n !== u.name) } : {}), ...(b.form ? { form: clean(b.form, 20) } : {}), start, end: start + ev.duration * MIN, status: 'confirmed', created: Date.now(), invitee: { name, email, tz, notes: clean(b.notes, 1000), phone: clean(b.phone, 40), smsOk: !!(ev.sms && SMS && b.smsOk && e164(b.phone)), location: clean(b.location, 200), answers, ...(guests.length ? { guests } : {}) } };
         bk.manage = base(req) + '/booking/' + bk.id + '?t=' + bk.token;
         const hu = db.users[ev.owner];
         let pass = null; if (b.pass && !old) { pass = (db.pkgBuys || {})[clean(b.pass, 20)]; const pk = pass && db.packages[pass.pkg];
