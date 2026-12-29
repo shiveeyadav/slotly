@@ -9,7 +9,7 @@ const fake = http.createServer((q, r) => { let b = ''; q.on('data', c => b += c)
   if (u.startsWith('/subscriptions')) return r.end(JSON.stringify({ id: 'sub_1', status: 'active', current_period_end: Date.now() / 1000 + 30 * 86400 }));
   r.statusCode = 404; r.end('{}'); }); }).listen(4992);
 fs.rmSync('/tmp/slsms', { recursive: true, force: true });
-const srv = spawn('node', ['server.js'], { env: { ...process.env, PORT, DATA_DIR: '/tmp/slsms', PUBLIC_URL: B, STRIPE_SECRET_KEY: 'sk_test_x', STRIPE_API: 'http://127.0.0.1:4992/', TWILIO_SID: 'AC123', TWILIO_TOKEN: 'tok', TWILIO_FROM: '+447700900000', TWILIO_API: 'http://127.0.0.1:4992/' }, stdio: 'ignore' });
+const srv = spawn('node', ['server.js'], { env: { ...process.env, PORT, DATA_DIR: '/tmp/slsms', PUBLIC_URL: B, STRIPE_SECRET_KEY: 'sk_test_x', STRIPE_API: 'http://127.0.0.1:4992/', TWILIO_ACCOUNT_SID: 'AC123', TWILIO_AUTH_TOKEN: 'tok', TWILIO_SMS_FROM: '+447700900000', TWILIO_API: 'http://127.0.0.1:4992/' }, stdio: 'ignore' });
 const j = async (p, o = {}, t) => { const r = await fetch(B + '/api/' + p, { method: o.method || (o.body ? 'POST' : 'GET'), headers: { 'Content-Type': 'application/json', ...(t ? { Authorization: 'Bearer ' + t } : {}) }, body: o.body ? JSON.stringify(o.body) : undefined }); return { s: r.status, d: await r.json().catch(() => ({})) }; };
 (async () => { try { await new Promise(r => setTimeout(r, 800));
   let r = await j('info'); ok(r.d.sms === true, 'SMS switched on when Twilio is set');

@@ -12,8 +12,8 @@ const http = require('http'), crypto = require('crypto'), fs = require('fs'), pa
 const PORT = process.env.PORT || 3000, DATA_DIR = process.env.DATA_DIR || path.join(__dirname, 'data'), PUB = path.join(__dirname, 'public');
 fs.mkdirSync(DATA_DIR, { recursive: true });
 const PUBLIC_URL = (process.env.PUBLIC_URL || '').replace(/\/$/, '');
-// text-message reminders through Twilio (optional): TWILIO_SID, TWILIO_TOKEN and TWILIO_FROM (a Twilio number) or TWILIO_MSID (a messaging service)
-const TW_SID = process.env.TWILIO_SID || '', TW_TOKEN = process.env.TWILIO_TOKEN || '', TW_FROM = process.env.TWILIO_FROM || '', TW_MSID = process.env.TWILIO_MSID || '', TW_API = process.env.TWILIO_API || 'https://api.twilio.com/2010-04-01/';
+// text-message reminders through Twilio (optional): TWILIO_SID (or TWILIO_ACCOUNT_SID), TWILIO_TOKEN (or TWILIO_AUTH_TOKEN) and TWILIO_FROM (or TWILIO_SMS_FROM) (a Twilio number) or TWILIO_MSID (a messaging service)
+const TW_SID = process.env.TWILIO_SID || process.env.TWILIO_ACCOUNT_SID || '', TW_TOKEN = process.env.TWILIO_TOKEN || process.env.TWILIO_AUTH_TOKEN || '', TW_FROM = process.env.TWILIO_FROM || process.env.TWILIO_SMS_FROM || '', TW_MSID = process.env.TWILIO_MSID || '', TW_API = process.env.TWILIO_API || 'https://api.twilio.com/2010-04-01/';
 const SMS = !!(TW_SID && TW_TOKEN && (TW_FROM || TW_MSID));
 async function sms(to, body) { if (!SMS || !/^\+\d{8,15}$/.test(to || '')) return false; try { const r = await fetch(`${TW_API}Accounts/${TW_SID}/Messages.json`, { method: 'POST', headers: { Authorization: 'Basic ' + Buffer.from(TW_SID + ':' + TW_TOKEN).toString('base64'), 'Content-Type': 'application/x-www-form-urlencoded' }, body: new URLSearchParams({ To: to, Body: body.slice(0, 320), ...(TW_MSID ? { MessagingServiceSid: TW_MSID } : { From: TW_FROM }) }), signal: AbortSignal.timeout(15000) }); if (!r.ok) console.error('sms', r.status, (await r.text()).slice(0, 200)); return r.ok; } catch (e) { console.error('sms', e.message); return false; } }
 const e164 = v => { const d = String(v || '').replace(/[^\d+]/g, ''); return /^\+\d{8,15}$/.test(d) ? d : /^00\d{8,15}$/.test(d) ? '+' + d.slice(2) : ''; };
