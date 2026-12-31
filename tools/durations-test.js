@@ -1,0 +1,24 @@
+// Invitees pick a length (like Calendly's multiple durations) and bookings remember where they came from (UTM).
+const { spawn } = require('child_process'), fs = require('fs');
+const PORT = 3997, B = 'http://127.0.0.1:' + PORT; let pass = 0, fail = 0; const ok = (c, m) => { c ? pass++ : fail++; console.log((c ? 'PASS ' : 'FAIL ') + m); };
+fs.rmSync('/tmp/sldur', { recursive: true, force: true });
+const srv = spawn('node', ['server.js'], { env: { ...process.env, PORT, DATA_DIR: '/tmp/sldur', PUBLIC_URL: B }, stdio: 'inherit' });
+const j = async (p, o = {}, t) => { const r = await fetch(B + '/api/' + p, { method: o.method || (o.body ? 'POST' : 'GET'), headers: { 'Content-Type': 'application/json', ...(t ? { Authorization: 'Bearer ' + t } : {}) }, body: o.body ? JSON.stringify(o.body) : undefined }); return { s: r.status, d: await r.json().catch(() => ({})) }; };
+(async () => { await new Promise(r => setTimeout(r, 700));
+  let r = await j('register', { body: { name: 'mia', password: 'secret1', email: 'mia@x.com', tz: 'Europe/London' } }); const T = r.d.token;
+  const ev = (await j('events', {}, T)).d.events[0];
+  r = await j('events/' + ev.id, { method: 'PUT', body: { ...ev, duration: 30, durations: [15, 60, 999, 'x'] } }, T); ok(r.s === 200 && JSON.stringify(r.d.durations) === '[15,30,60]', 'event offers 15, 30 and 60 minutes (bad values dropped): ' + JSON.stringify(r.d.durations));
+  r = await j('p/mia/' + ev.slug); ok(JSON.stringify(r.d.event.durations) === '[15,30,60]', 'public page lists the lengths');
+  const now = Date.now(), q = d => j(`p/mia/${ev.slug}/slots?from=${now}&to=${now + 14 * 864e5}&d=${d}`);
+  const s15 = (await q(15)).d.slots, s60 = (await q(60)).d.slots, s30 = (await q(30)).d.slots;
+  ok(s15.length > s30.length && s30.length > s60.length, `shorter meetings give more times (${s15.length} > ${s30.length} > ${s60.length})`);
+  const late = s15.find(t => !s60.includes(t)); ok(!!late, 'some 15-min times are too late for a 60-min meeting');
+  r = await j(`p/mia/${ev.slug}/book`, { body: { name: 'Ana', email: 'ana@x.com', start: late, duration: 60, tz: 'Europe/London' } }); ok(r.s === 409, '60 minutes cannot start where only 15 fit');
+  r = await j(`p/mia/${ev.slug}/book`, { body: { name: 'Ana', email: 'ana@x.com', start: s60[0], duration: 60, tz: 'Europe/London', utm: { source: 'instagram', campaign: 'jan-promo', junk: 'x' } } });
+  ok(r.s === 200 && r.d.booking.end - r.d.booking.start === 60 * 60000, 'booked for 60 minutes');
+  r = await j(`p/mia/${ev.slug}/book`, { body: { name: 'Bo', email: 'bo@x.com', start: s30[s30.length - 1], duration: 45, tz: 'Europe/London' } }); ok(r.s === 200 && r.d.booking.end - r.d.booking.start === 30 * 60000, 'a length not offered falls back to the normal 30');
+  const bk = (await j('bookings', {}, T)).d.bookings; const a = bk.find(x => x.invitee.name === 'Ana'); ok(a && a.utm && a.utm.source === 'instagram' && !a.utm.junk, 'host sees where the booking came from');
+  r = await j('analytics', {}, T); if (!r.d.bySource) console.log(r.s, JSON.stringify(r.d).slice(0, 200)); ok(r.d.bySource.find(x => x.source === 'instagram').n === 1 && r.d.bySource.find(x => x.source === 'Direct').n === 1 && r.d.byCampaign[0].campaign === 'jan-promo', 'analytics by source and campaign');
+  r = await j(`p/mia/${ev.slug}/slots?from=${now}&to=${now + 14 * 864e5}&d=60`); ok(!r.d.slots.includes(s60[0]), 'booked time is gone');
+  console.log(`\n${pass} passed, ${fail} failed`); srv.kill(); process.exit(fail ? 1 : 0);
+})().catch(e => { console.error(e); srv.kill(); process.exit(1); });

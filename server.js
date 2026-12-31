@@ -316,11 +316,13 @@ const meOut = u => ({ name: u.name, display: u.display || u.name, email: u.email
   google: { ready: !!GOOGLE_ID, connected: !!(u.google && u.google.refresh), email: (u.google && u.google.email) || '', error: (u.google && u.google.error) || '' },
   video: Object.fromEntries(Object.keys(VIDEO).map(k => [k, { ready: !!VIDEO[k].id, connected: videoOn(u, k), email: ((u.video || {})[k] || {}).email || '', error: ((u.video || {})[k] || {}).error || '' }])),
   pay: { connected: !!u.stripeKey, test: /_test_/.test(u.stripeKey || ''), account: u.stripeAccount || '' } });
-const evOut = e => ({ id: e.id, slug: e.slug, title: e.title, duration: e.duration, description: e.description || '', color: e.color, location: e.location || { type: 'meet' }, schedule: e.schedule, bufBefore: e.bufBefore || 0, bufAfter: e.bufAfter || 0,
+const evOut = e => ({ id: e.id, slug: e.slug, title: e.title, duration: e.duration, durations: e.durations || [], description: e.description || '', color: e.color, location: e.location || { type: 'meet' }, schedule: e.schedule, bufBefore: e.bufBefore || 0, bufAfter: e.bufAfter || 0,
   notice: e.notice ?? 240, maxPerDay: e.maxPerDay || 0, window: e.window || 60, increment: e.increment || 0, questions: e.questions || [], seats: e.seats || 1, active: e.active !== false, secret: !!e.secret, reminders: e.reminders !== false, sms: !!e.sms, guests: e.guests !== false, created: e.created, kind: e.kind || 'solo', hosts: e.hosts || [], redirect: e.redirect || '', price: e.price || 0, currency: e.currency || 'usd' });
 const pollOut = (p, owner) => ({ id: p.id, title: p.title, duration: p.duration, note: p.note || '', options: p.options, status: p.status, booked: p.booked ?? null, created: p.created,
   votes: Object.values(p.votes).map(v => ({ name: v.name, yes: v.yes, ...(owner ? { email: v.email } : {}) })), counts: p.options.map((_, i) => Object.values(p.votes).filter(v => v.yes.includes(i)).length) });
-const bOut = (b, host) => { const ev = db.events[b.event] || (b.poll && db.polls && db.polls[b.poll] ? { title: db.polls[b.poll].title, color: '#7c3aed' } : {}), hu = db.users[b.owner] || {}; return { hostName: hu.display || hu.name || '', hostUser: b.owner, cohosts: b.cohosts || [], id: b.id, event: b.event, eventTitle: ev.title, color: ev.color, start: b.start, end: b.end, status: b.status, invitee: host ? b.invitee : { name: b.invitee.name, tz: b.invitee.tz }, location: locText(ev, b), reason: b.reason || '', created: b.created, noShow: !!b.noShow, paid: b.paid ? { amount: b.paid.amount, currency: b.paid.currency, refunded: !!b.refunded } : null, ...(host ? { manage: b.manage } : {}) }; };
+const bOut = (b, host) => { const ev = db.events[b.event] || (b.poll && db.polls && db.polls[b.poll] ? { title: db.polls[b.poll].title, color: '#7c3aed' } : {}), hu = db.users[b.owner] || {}; return { hostName: hu.display || hu.name || '', hostUser: b.owner, cohosts: b.cohosts || [], id: b.id, event: b.event, eventTitle: ev.title, color: ev.color, start: b.start, end: b.end, status: b.status, invitee: host ? b.invitee : { name: b.invitee.name, tz: b.invitee.tz }, location: locText(ev, b), reason: b.reason || '', created: b.created, noShow: !!b.noShow, ...(host && b.utm ? { utm: b.utm } : {}), paid: b.paid ? { amount: b.paid.amount, currency: b.paid.currency, refunded: !!b.refunded } : null, ...(host ? { manage: b.manage } : {}) }; };
+// where a booking came from: utm_source / utm_medium / utm_campaign on the booking link (like Calendly's UTM tracking)
+const utmOf = x => { if (!x || typeof x !== 'object') return null; const o = {}; for (const k of ['source', 'medium', 'campaign']) { const v = clean(x[k], 60); if (v) o[k] = v; } return Object.keys(o).length ? o : null; };
 const slugify = s => clean(s, 60).toLowerCase().normalize('NFKD').replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 40) || 'meeting';
 function sanitizeEvent(b, e, owner) {
   const durs = Math.round(+b.duration); if (!(durs >= 5 && durs <= 720)) throw new Error('Duration: 5–720 minutes.');
@@ -330,7 +332,8 @@ function sanitizeEvent(b, e, owner) {
   const qs = (Array.isArray(b.questions) ? b.questions : []).slice(0, 10).map(q => ({ id: clean(q.id, 12) || id(4), label: clean(q.label, 120), type: ['text', 'textarea', 'phone'].includes(q.type) ? q.type : 'text', required: !!q.required })).filter(q => q.label);
   const n = (v, lo, hi, d) => { v = Math.round(+v); return isFinite(v) ? Math.max(lo, Math.min(hi, v)) : d; };
   const sch = db.schedules[b.schedule] && db.schedules[b.schedule].owner === owner ? b.schedule : (Object.values(db.schedules).find(s => s.owner === owner) || {}).id;
-  return { title, slug, duration: durs, description: clean(b.description, 2000), color: /^#[0-9a-f]{6}$/i.test(b.color) ? b.color : '#0b6e4f', location: loc, schedule: sch, bufBefore: n(b.bufBefore, 0, 240, 0), bufAfter: n(b.bufAfter, 0, 240, 0),
+  const durations = [...new Set([durs, ...(Array.isArray(b.durations) ? b.durations : []).map(x => Math.round(+x)).filter(x => x >= 5 && x <= 720)])].sort((a, c) => a - c).slice(0, 6);
+  return { title, slug, duration: durs, durations: durations.length > 1 ? durations : [], description: clean(b.description, 2000), color: /^#[0-9a-f]{6}$/i.test(b.color) ? b.color : '#0b6e4f', location: loc, schedule: sch, bufBefore: n(b.bufBefore, 0, 240, 0), bufAfter: n(b.bufAfter, 0, 240, 0),
     notice: n(b.notice, 0, 43200, 240), maxPerDay: n(b.maxPerDay, 0, 100, 0), window: n(b.window, 1, 365, 60), increment: n(b.increment, 0, 240, 0), questions: qs, seats: n(b.seats, 1, 500, 1), active: b.active !== false, secret: !!b.secret, reminders: b.reminders !== false, sms: !!b.sms, guests: b.guests !== false,
     redirect: /^https:\/\/[^\s]{3,}$/.test(String(b.redirect || '').trim()) ? clean(b.redirect, 500) : '', // after booking, send people to this page (like Calendly)
     price: Math.max(0, Math.min(100000, Math.round((+b.price || 0) * 100) / 100)), currency: CUR.includes(b.currency) ? b.currency : 'usd',
@@ -381,7 +384,8 @@ const server = http.createServer(async (req, res) => {
         const { schedule, ...e } = evOut(ev); e.sms = !!(e.sms && SMS && planOf(u) !== 'free'); return send(res, 200, { host: { name: u.name, display: u.display || u.name, color: u.color || '#0b6e4f', avatar: u.avatar || '', tz: u.tz }, branding: planOf(u) === 'free', event: e }); }
       if ((m = M('GET', /^\/api\/p\/([a-z0-9_-]+)\/([a-z0-9-]+)\/slots$/))) { const u = db.users[m[1]], ev = u && Object.values(db.events).find(e => e.owner === u.name && e.slug === m[2]); if (!ev || ev.active === false) return send(res, 404, { error: 'Not available' });
         const from = +url.searchParams.get('from') || Date.now(), to = Math.min(+url.searchParams.get('to') || from + 35 * DAY, from + 45 * DAY); const ex = url.searchParams.get('reschedule');
-        return send(res, 200, { slots: await slotsAll(ev, from, to, ex) }); }
+        const dq = Math.round(+url.searchParams.get('d')), evd = (ev.durations || []).includes(dq) ? { ...ev, duration: dq } : ev;
+        return send(res, 200, { slots: await slotsAll(evd, from, to, ex) }); }
       if ((m = M('POST', /^\/api\/p\/([a-z0-9_-]+)\/([a-z0-9-]+)\/book$/))) {
         if (limited('book:' + ip, 20, 36e5)) return send(res, 429, { error: 'Too many bookings from here. Try again later.' });
         const u = db.users[m[1]], ev = u && Object.values(db.events).find(e => e.owner === u.name && e.slug === m[2]); if (!ev || ev.active === false) return send(res, 404, { error: 'This event is not available.' });
@@ -393,9 +397,10 @@ const server = http.createServer(async (req, res) => {
         if (guests.length && ev.guests === false) return send(res, 400, { error: 'This event does not allow guests.' });
         const answers = {}; for (const q of ev.questions || []) { const v = clean((b.answers || {})[q.id], 1000); if (q.required && !v) return send(res, 400, { error: `Please answer: ${q.label}` }); if (v) answers[q.label] = v; }
         let old = null; if (b.reschedule) { old = db.bookings[b.reschedule]; if (!old || old.token !== b.token || old.status !== 'confirmed') return send(res, 400, { error: 'This booking can no longer be changed.' }); }
-        const free = await slotsAll(ev, start - 1, start + 1, old && old.id); if (!free.includes(start)) return send(res, 409, { error: 'Sorry, that time was just taken. Please pick another.' });
-        const host = ev.kind === 'roundrobin' ? await pickHost(ev, start, old && old.id) : u.name; if (!host) return send(res, 409, { error: 'Sorry, that time was just taken. Please pick another.' });
-        const bk = { id: id(8), token: id(12), event: ev.id, owner: host, ...(ev.kind === 'collective' ? { cohosts: teamHosts(ev).filter(n => n !== u.name) } : {}), ...(b.form ? { form: clean(b.form, 20) } : {}), start, end: start + ev.duration * MIN, status: 'confirmed', created: Date.now(), invitee: { name, email, tz, notes: clean(b.notes, 1000), phone: clean(b.phone, 40), smsOk: !!(ev.sms && SMS && b.smsOk && e164(b.phone)), location: clean(b.location, 200), answers, ...(guests.length ? { guests } : {}) } };
+        const bd = Math.round(+b.duration), evd = (ev.durations || []).includes(bd) ? { ...ev, duration: bd } : ev;
+        const free = await slotsAll(evd, start - 1, start + 1, old && old.id); if (!free.includes(start)) return send(res, 409, { error: 'Sorry, that time was just taken. Please pick another.' });
+        const host = ev.kind === 'roundrobin' ? await pickHost(evd, start, old && old.id) : u.name; if (!host) return send(res, 409, { error: 'Sorry, that time was just taken. Please pick another.' });
+        const bk = { id: id(8), token: id(12), event: ev.id, owner: host, ...(ev.kind === 'collective' ? { cohosts: teamHosts(ev).filter(n => n !== u.name) } : {}), ...(b.form ? { form: clean(b.form, 20) } : {}), start, end: start + evd.duration * MIN, status: 'confirmed', created: Date.now(), ...(utmOf(b.utm) ? { utm: utmOf(b.utm) } : {}), invitee: { name, email, tz, notes: clean(b.notes, 1000), phone: clean(b.phone, 40), smsOk: !!(ev.sms && SMS && b.smsOk && e164(b.phone)), location: clean(b.location, 200), answers, ...(guests.length ? { guests } : {}) } };
         bk.manage = base(req) + '/booking/' + bk.id + '?t=' + bk.token;
         const hu = db.users[ev.owner];
         let pass = null; if (b.pass && !old) { pass = (db.pkgBuys || {})[clean(b.pass, 20)]; const pk = pass && db.packages[pass.pkg];
@@ -629,6 +634,8 @@ const server = http.createServer(async (req, res) => {
           byEvent: Object.entries(by(x => x.event)).map(([e, n]) => ({ title: (db.events[e] || {}).title || 'Deleted event', color: (db.events[e] || {}).color || '#999', n })).sort((a, c) => c.n - a.n),
           byWeekday: [1, 2, 3, 4, 5, 6, 0].map(d => ({ d, n: conf.filter(x => parts(x.start, tz).wd === d).length })), byHour: Array.from({ length: 24 }, (_, hh) => conf.filter(x => parts(x.start, tz).h === hh).length),
           byWeek: Object.entries(by(x => wk(x.created))).sort().slice(-12).map(([w, n]) => ({ w, n })), byHost: Object.entries(by(x => x.owner)).map(([n0, n]) => ({ name: (db.users[n0] || {}).display || n0, n })),
+          bySource: Object.entries(by(x => (x.utm && x.utm.source) || (x.form ? 'Routing form' : 'Direct'))).map(([source, n]) => ({ source, n })).sort((a, c) => c.n - a.n),
+          byCampaign: Object.entries(by(x => (x.utm && x.utm.campaign) || '')).filter(([k]) => k).map(([campaign, n]) => ({ campaign, n })).sort((a, c) => c.n - a.n),
           forms: Object.values(db.forms).filter(f => f.owner === me.name).map(f => ({ title: f.title, submits: (f.stats || {}).submits || 0, booked: mine.filter(x => x.form === f.id).length })) }); }
 
       // ----- billing -----

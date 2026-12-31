@@ -94,3 +94,4 @@ textarea{resize:vertical}label.lab{display:block;font-weight:700;font-size:13px;
 .hook{display:flex;justify-content:space-between;gap:10px;align-items:center;border:1px solid #e3e8e6;border-radius:10px;padding:10px;margin:6px 0;word-break:break-all}.hook .row{flex-wrap:nowrap}
 
 .card.pkg.off{opacity:.6}.card.pkg .big{font-size:22px;font-weight:800;margin:6px 0}.pub .big{font-size:22px;font-weight:800}
+.durpick{display:flex!important;flex-wrap:wrap;gap:6px!important}.durpick button{font:600 13.5px var(--f,inherit);padding:6px 11px;border-radius:8px;border:1.5px solid var(--line,#ddd);background:#fff;color:inherit;cursor:pointer}.durpick button.on{border-color:var(--brand);background:var(--brand);color:#fff}
